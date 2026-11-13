@@ -14,6 +14,9 @@ from afpstudio.desktop import DesktopBridge, LocalServer
 from afpstudio.security.paths import PathError, resolve_under_roots, safe_output_path
 
 
+pytestmark = pytest.mark.usefixtures("desktop_dialog_api")
+
+
 @pytest.fixture
 def desktop_config(tmp_path, monkeypatch):
     """A configuration that keeps everything inside ``tmp_path``."""

@@ -533,3 +533,23 @@ def test_unsupported_graphic_not_rendered_still_allows_approval(engine, tmp_path
     doc = Document(tmp_path, content=lambda p: svg(issues=[issue]))
     result = engine.export_pdf(doc, tmp_path / "unsupported.pdf", allow_incomplete=True)
     assert result["status"] == "completed_with_warnings"
+
+
+def test_unsafe_alias_precedes_stale_source_error(engine, tmp_path):
+    """Linux hard-link creation can change ctime without changing source bytes."""
+    doc = Document(tmp_path)
+    alias = tmp_path / "alias.pdf"
+    os.link(doc.path, alias)
+    checked = []
+
+    def stale_source():
+        checked.append(True)
+        raise SourceChangedError("Source signature changed after alias creation.")
+
+    doc.check_sources = stale_source
+    with pytest.raises(engine.PdfExportError, match="distinct from every source"):
+        engine.export_pdf(doc, alias, overwrite=True)
+    assert not checked, "Reject source aliases before examining stale snapshot state"
+    assert doc.path.read_bytes() == b"original AFP evidence"
+    assert alias.read_bytes() == b"original AFP evidence"
+    no_parts(tmp_path)

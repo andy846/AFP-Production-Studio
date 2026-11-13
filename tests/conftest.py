@@ -117,3 +117,19 @@ def app_client(tmp_path, monkeypatch):
     application.config.update(TESTING=True)
     with application.test_client() as client:
         yield client
+
+
+@pytest.fixture
+def desktop_dialog_api(monkeypatch):
+    """Fake-window contract tests require constants, not an installed GUI shell.
+
+    Do not use this fixture for native-shell E2E tests. Missing-dependency
+    behavior still has its own test that intercepts the real import statement.
+    """
+    from enum import Enum
+    from types import ModuleType
+
+    module = ModuleType("webview")
+    module.FileDialog = Enum("FileDialog", "OPEN SAVE FOLDER")
+    monkeypatch.setitem(sys.modules, "webview", module)
+    return module

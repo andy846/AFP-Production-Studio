@@ -229,7 +229,7 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
         check()
         document.check_sources()
 
-    checkpoint()
+    check()
     if not document.parse_complete or getattr(document.index, "truncated", False):
         raise PdfExportError("Structurally incomplete source documents cannot be exported.", code="incomplete_source")
     count = document.page_count
@@ -257,6 +257,9 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
         validate_destination()
     except (PathError, ValueError, OSError) as exc:
         raise PdfExportError("Output must be a safe PDF path distinct from every source.", code="unsafe_output") from exc
+    # A new hard link can change source ctime: reject aliases first, while
+    # preserving SourceChangedError for otherwise safe destinations.
+    document.check_sources()
     if target.exists() and not overwrite:
         raise PdfExportError("Output exists; explicit replacement confirmation is required.", code="output_exists")
 

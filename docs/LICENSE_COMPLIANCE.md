@@ -88,11 +88,17 @@ second engine can be dropped in — not to escape the licence.
 ## 3. iText 9 — AGPL-3.0
 
 Alpheus declares `com.itextpdf:kernel`, `io`, `layout` and `barcodes` at
-version 9.0.0. iText 9 is licensed under the AGPL-3.0, which is
-**not** compatible with GPL-3.0 for a combined distribution.
+version 9.0.0. iText 9 is licensed under the AGPL-3.0. A blanket claim
+that GPLv3 and AGPLv3 cannot be combined is incorrect: GPLv3 section 13
+expressly permits a specified combination with AGPLv3 code, with the
+AGPL network-interaction requirements applying to that combination.
+See https://www.gnu.org/licenses/gpl-3.0.html#section13.
 
-Studio avoids that problem by not shipping the AGPL code and not
-requiring it:
+That permission does not establish a proprietary distribution entitlement
+or resolve all copyright and commercial-licence questions. Obtain a
+qualified legal review for the actual combined artifacts and distribution.
+
+Studio currently does not ship or require the AGPL code:
 
 * The adapter jar contains the Alpheus **library** classes, the Studio
   adapter classes and SLF4J. It does not contain any iText class.

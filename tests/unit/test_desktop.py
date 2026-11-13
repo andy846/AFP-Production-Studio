@@ -28,6 +28,9 @@ from afpstudio.desktop import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("desktop_dialog_api")
+
+
 @pytest.fixture
 def desktop_config(tmp_path, monkeypatch):
     """A configuration that keeps everything inside ``tmp_path``."""
