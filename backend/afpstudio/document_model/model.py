@@ -31,7 +31,7 @@ from afpstudio.preflight.media import (
 from afpstudio.printer_profiles.schema import PrinterProfile
 from afpstudio.parser_adapters.contract import compare_with_local
 from afpstudio.viewer.cache import PageCache
-from afpstudio.viewer.index import DocumentIndex, build_index
+from afpstudio.viewer.index import PTX, DocumentIndex, build_index
 from afpstudio.viewer.renderer import PageRenderer
 from afpstudio.viewer.resources import preflight_resources
 from afpstudio.security.paths import PathError, safe_output_path
@@ -47,6 +47,19 @@ def source_signature(path: Path):
     except OSError as exc:
         raise SourceChangedError("A source file is unavailable or access was denied. Reopen the document.") from exc
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+class ExplicitPagesRequired(ValueError):
+    """Native preview cannot safely enumerate an implicit page layout.
+
+    Preserve the one existing index for read-only structure diagnostics.
+    The standalone viewer keeps its original behavior unless explicitly opted in.
+    """
+
+    def __init__(self, index, source_signatures):
+        super().__init__("Native page previews require explicit page brackets.")
+        self.index = index
+        self.source_signatures = dict(source_signatures)
 
 
 def sf_name(sf_id: int) -> str:
@@ -78,6 +91,35 @@ class FieldRow:
             "token": self.token,
             "in_page": self.in_page,
         }
+
+
+def field_rows(
+    index,
+    page: int | None = None,
+    limit: int = 5000,
+    offset: int = 0,
+) -> list[FieldRow]:
+    """Return structured field rows, optionally limited to one page."""
+    rows: list[FieldRow] = []
+    if page is None:
+        candidates: Iterable[int] = range(index.field_count)
+    else:
+        candidates = index.fields_for_page(page)
+    for i in candidates[offset:offset + limit]:
+        field_ref = index.field(i)
+        rows.append(
+            FieldRow(
+                index=i,
+                offset=field_ref.offset,
+                length=field_ref.length,
+                sf_id=field_ref.sf_id,
+                name=sf_name(field_ref.sf_id),
+                page=field_ref.page if field_ref.page >= 0 else None,
+                token=field_ref.token,
+                in_page=field_ref.in_page,
+            )
+        )
+    return rows
 
 
 @dataclass
@@ -132,33 +174,9 @@ class DocumentSession:
             cache.put(self.document_id, page, svg)
         return svg
 
-    def fields(
-        self,
-        page: int | None = None,
-        limit: int = 5000,
-        offset: int = 0,
-    ) -> list[FieldRow]:
-        """Return structured field rows, optionally limited to one page."""
-        rows: list[FieldRow] = []
-        if page is None:
-            candidates: Iterable[int] = range(self.index.field_count)
-        else:
-            candidates = self.index.fields_for_page(page)
-        for i in candidates[offset:offset + limit]:
-            field_ref = self.index.field(i)
-            rows.append(
-                FieldRow(
-                    index=i,
-                    offset=field_ref.offset,
-                    length=field_ref.length,
-                    sf_id=field_ref.sf_id,
-                    name=sf_name(field_ref.sf_id),
-                    page=field_ref.page if field_ref.page >= 0 else None,
-                    token=field_ref.token,
-                    in_page=field_ref.in_page,
-                )
-            )
-        return rows
+    def fields(self, page: int | None = None, limit: int = 5000, offset: int = 0) -> list[FieldRow]:
+        """Return the same bounded field rows used by native diagnostics."""
+        return field_rows(self.index, page=page, limit=limit, offset=offset)
 
     def page_for_offset(self, offset: int) -> int | None:
         """Map a byte offset back to the page that contains it."""
@@ -319,6 +337,7 @@ class DocumentStore:
         parser: str = "studio",
         check_cancelled=None,
         input_format="standard",
+        require_explicit_pages=False,
     ) -> DocumentSession:
         """Index, analyse and preflight a document."""
         path = Path(path)
@@ -328,8 +347,18 @@ class DocumentStore:
         for form_def in form_defs or ():
             form_path = Path(form_def)
             sources[form_path] = source_signature(form_path)
-        index = build_index(path, progress=progress, input_format=input_format)
+        index = build_index(path, progress=progress, input_format=input_format, check_cancelled=check)
         check()
+        if require_explicit_pages:
+            implicit = not index.page_count
+            for position in range(index.field_count):
+                if position % 256 == 0:
+                    check()
+                if index.sf_ids[position] == PTX and not index.in_page[position]:
+                    implicit = True
+                    break
+            if implicit:
+                raise ExplicitPagesRequired(index, sources)
         analysis = analyse_media(index, path, check_cancelled=check)
         check()
 

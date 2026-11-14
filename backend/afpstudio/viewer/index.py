@@ -234,12 +234,14 @@ def decode_ebcdic_name(raw: bytes) -> str:
     return "".join(ch for ch in text if ch.isprintable()).strip()
 
 
-def build_index(path: Path, progress=None, input_format="standard", *, max_fields=2_000_000, max_pages=100_000) -> DocumentIndex:
+def build_index(path: Path, progress=None, input_format="standard", *, max_fields=2_000_000, max_pages=100_000, check_cancelled=None) -> DocumentIndex:
     """Scan ``path`` once and return its :class:`DocumentIndex`.
 
     ``progress`` is an optional callable taking a percentage; the
     background job uses it so the UI can show a bar.
     """
+    check = check_cancelled or (lambda: None)
+    check()
     path = Path(path)
     if input_format not in ("standard", "rdw"):
         raise IndexingError("Unsupported input format.")
@@ -267,6 +269,8 @@ def build_index(path: Path, progress=None, input_format="standard", *, max_field
             last_report = 0.0
 
             while pos < size:
+                if index.field_count % 256 == 0:
+                    check()
                 if index.field_count >= max_fields:
                     index.warnings.append({"code": "FIELD_LIMIT", "offset": pos, "message": "Structured field limit reached; analysis is incomplete."})
                     index.truncated = True
@@ -444,6 +448,7 @@ def build_index(path: Path, progress=None, input_format="standard", *, max_field
         bracket_error("PAGE_GROUP_UNCLOSED", pos, "Named page group remains open at end of input.")
     if index.page_field_ends:
         index.page_field_ends[-1] = len(index.offsets)
+    check()
     if progress is not None:
         progress(1.0)
     return index

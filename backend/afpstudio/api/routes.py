@@ -8,8 +8,6 @@ opened, and an export can never be pointed at the AFP it is describing.
 
 from __future__ import annotations
 
-import json
-import hashlib
 import uuid
 from bisect import bisect_left
 from pathlib import Path
@@ -20,7 +18,6 @@ from flask import Blueprint, current_app, jsonify, request, session
 from afpstudio.document_model.model import DocumentStore, SourceChangedError
 from afpstudio.comparison import (Comparison, ComparisonError, collect, compare_rows,
                                   comparison_report, visual_difference)
-from afpstudio.engineering.conversion import ConversionError
 from afpstudio.document_model.structure import build_structure_index
 from afpstudio.parser_adapters.alpheus import AlpheusAdapter
 from afpstudio.parser_adapters.contract import AdapterError
@@ -35,7 +32,9 @@ from afpstudio.security.paths import PathError, resolve_under_roots, resolve_sel
 from afpstudio.security.paths import atomic_write_bytes, resolve_report_folder
 from afpstudio.viewer.resources import resource_dependencies
 from afpstudio.viewer.jobs import JobQueueFull
-from afpstudio.viewer.renderer import RenderError, TextSearchReplay
+from afpstudio.viewer.renderer import RenderError
+from afpstudio.services.preflight import preflight_snapshot as _preflight_snapshot
+from afpstudio.services.search import search_preview
 from afpstudio.engineering.writer import write_document
 from afpstudio.engineering.conversion import convert_preview
 from afpstudio.engineering.documents import combine_documents
@@ -448,48 +447,11 @@ def search_preview_text(document_id: str):
         return _error("Enter a search query of at most 256 characters.")
     if codepage not in ("cp037", "cp500"):
         return _error("Select a supported fallback code page.")
-    needle = query.strip().casefold()
-    total = document.page_count
-    indexed = document.index.page_count
     store = _store()
 
     def work(context):
-        items = []
-        scanned = 0
-        incomplete = total - indexed
-        limited = False
-        work_limited = False
-        replay = TextSearchReplay(document.path, document.index)
-        for page in range(indexed):
-            context.progress(page / max(1, total), f"Searching page {page + 1} of {total}.")
-            if store.get(document_id) is not document:
-                raise SourceChangedError("The document was closed during search.")
-            if not replay.allow_page(page):
-                work_limited = True
-                break
-            try:
-                result = document.renderer.text_runs(page, codepage=codepage, replay=replay)
-            except RenderError:
-                incomplete += 1
-                continue
-            scanned += 1
-            if not result["complete"]:
-                incomplete += 1
-            for run in result["items"]:
-                start = run["text"].casefold().find(needle)
-                if start < 0:
-                    continue
-                if len(items) == 200:
-                    limited = True
-                    break
-                snippet = run["text"][max(0, start - 60):start + len(query) + 60]
-                items.append({"page": run["page"], "offset": run["offset"], "text": snippet})
-            if limited:
-                break
-        document.check_sources()
-        return {"items": items, "scanned_pages": scanned, "total_pages": total,
-                "complete": not (incomplete or limited or work_limited or document.index.truncated),
-                "incomplete_pages": incomplete, "limited": limited, "work_limited": work_limited}
+        return search_preview(document, query, codepage, context,
+                              is_current=lambda: store.get(document_id) is document)
 
     try:
         job = _jobs().submit("text-search", "Search preview text", work, document_id=document_id)
@@ -663,17 +625,6 @@ def _journal_report(document):
         result["release_gate"]["eligible"] = False
         result["release_gate"]["reasons"].append("Current complete media preflight has not passed.")
     return result
-
-
-def _preflight_snapshot(document):
-    if not document.preflight_snapshot:
-        hasher = hashlib.sha256(json.dumps(document.preflight.as_dict(), sort_keys=True).encode())
-        for path in document.source_signatures:
-            if path != document.path:
-                with path.open("rb") as source:
-                    hasher.update(hashlib.file_digest(source, "sha256").digest())
-        document.preflight_snapshot = hasher.hexdigest()
-    return document.preflight_snapshot
 
 
 @bp.route("/documents/<document_id>/production-journal", methods=["GET", "POST"])
