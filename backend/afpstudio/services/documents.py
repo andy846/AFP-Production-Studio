@@ -187,7 +187,15 @@ class DocumentService:
         root = validate_svg(svg)
         issues = tuple(_diagnostics(root))
         context.check_cancelled()
-        png = resvg_py.svg_to_bytes(svg_string=svg, width=width, height=height,
+        # Specify the viewport, retaining the renderer's original viewBox and
+        # aspect ratio. resvg width/height fitting can otherwise round one side
+        # by a pixel instead of honoring both requested dimensions.
+        from xml.etree.ElementTree import tostring
+        if "viewBox" not in root.attrib:
+            raise ValueError("Preview SVG lacks an explicit source viewBox.")
+        root.set("width", str(width))
+        root.set("height", str(height))
+        png = resvg_py.svg_to_bytes(svg_string=tostring(root, encoding="unicode"),
                                    background="#ffffff", log_information=False)
         with Image.open(io.BytesIO(png)) as image:
             if image.size != (width, height):

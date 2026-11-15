@@ -390,3 +390,16 @@ def test_preflight_bounds_nested_findings(tmp_path):
     assert "findings" not in response["pages"][0]
     assert len(response["findings"]) == 1
     assert response["finding_total"] >= 5000
+
+
+@pytest.mark.parametrize("dpi", [96, 150, 192])
+def test_a4_preview_uses_exact_viewport_without_resvg_aspect_rounding(tmp_path, dpi):
+    source = snapshot(tmp_path / "a4.afp", sf.simplex_document(1))
+    service = DocumentService()
+    handle = service.open_source(source)
+    from afpstudio.engineering.pdf_export import _geometry
+    expected = _geometry(service._state(handle).document, 0, dpi)[:2]
+    result = service.render_page(handle, 0, RenderRequest(dpi))
+    with Image.open(io.BytesIO(result.png)) as image:
+        assert image.size == expected
+    service.close(handle)
