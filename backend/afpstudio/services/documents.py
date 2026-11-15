@@ -289,6 +289,11 @@ class DocumentService:
             document = state.document
             state.statistics = build_statistics(document.preflight,
                 missing_resources=document.missing_resources, parsing_warnings=document.index.warnings)
+            if state.snapshot.original_path is not None:
+                # Logical report identity is separate from the immutable parser path.
+                state.statistics = replace(state.statistics,
+                    filename=state.snapshot.original_path.name,
+                    file_path=str(state.snapshot.original_path))
         return state.statistics
 
     def statistics(self, handle):
