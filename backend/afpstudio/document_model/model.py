@@ -31,7 +31,7 @@ from afpstudio.preflight.media import (
 from afpstudio.printer_profiles.schema import PrinterProfile
 from afpstudio.parser_adapters.contract import compare_with_local
 from afpstudio.viewer.cache import PageCache
-from afpstudio.viewer.index import PTX, DocumentIndex, build_index
+from afpstudio.viewer.index import DocumentIndex, build_index
 from afpstudio.viewer.renderer import PageRenderer
 from afpstudio.viewer.resources import preflight_resources
 from afpstudio.security.paths import PathError, safe_output_path
@@ -349,16 +349,9 @@ class DocumentStore:
             sources[form_path] = source_signature(form_path)
         index = build_index(path, progress=progress, input_format=input_format, check_cancelled=check)
         check()
-        if require_explicit_pages:
-            implicit = not index.page_count
-            for position in range(index.field_count):
-                if position % 256 == 0:
-                    check()
-                if index.sf_ids[position] == PTX and not index.in_page[position]:
-                    implicit = True
-                    break
-            if implicit:
-                raise ExplicitPagesRequired(index, sources)
+        renderer = PageRenderer(path, index)
+        if require_explicit_pages and (not index.page_count or renderer.has_implicit_text(check)):
+            raise ExplicitPagesRequired(index, sources)
         analysis = analyse_media(index, path, check_cancelled=check)
         check()
 
@@ -390,7 +383,6 @@ class DocumentStore:
         if adapter_error is not None:
             parser_failures.append(dict(adapter_error))
 
-        renderer = PageRenderer(path, index)
         preflight = run_preflight(
             path,
             index,

@@ -30,7 +30,7 @@ from readafp.parser import StructuredField
 from readafp.ptoca import extract_pages
 from readafp.render import page_to_svg
 
-from .index import ALWAYS_INCLUDE, PTX, DocumentIndex
+from .index import ALWAYS_INCLUDE, BMO, BPS, EMO, EPG, EPS, PTX, DocumentIndex
 
 
 class RenderError(Exception):
@@ -146,6 +146,7 @@ class PageRenderer:
         self.embed_small_fonts = embed_small_fonts
         self._extra: list[str] | None = None
         self._shared_fields: list[int] | None = None
+        self._implicit_text: bool | None = None
 
     def replay_fields(self, page: int) -> list[int]:
         """Merge document state with one page without rescanning every page."""
@@ -164,18 +165,38 @@ class PageRenderer:
 
     # -- page inventory --------------------------------------------------
 
+    def has_implicit_text(self, check_cancelled=None) -> bool:
+        """Find loose document text, excluding text painted onto resource captures."""
+        if self._implicit_text is not None:
+            return self._implicit_text
+        # Follow readAFP's overlay/page-segment capture boundaries. The broad
+        # replay-scope flag also covers print files and environment groups, so
+        # it cannot tell us whether unbracketed PTX becomes a standalone page.
+        capture_ends = {BMO: EMO, BPS: EPS}
+        captures = []
+        for position, sf_id in enumerate(self.index.sf_ids):
+            if check_cancelled is not None and position % 256 == 0:
+                check_cancelled()
+            if sf_id in capture_ends:
+                captures.append(capture_ends[sf_id])
+            elif sf_id == EPG:
+                captures.clear()
+            elif captures and sf_id == captures[-1]:
+                captures.pop()
+            elif sf_id == PTX and not captures and not self.index.in_page[position]:
+                self._implicit_text = True
+                return True
+        self._implicit_text = False
+        return False
+
     def _extra_pages(self) -> list[str]:
         """Pages that are not bracketed by Begin Page / End Page."""
         if self._extra is not None:
             return self._extra
-        selection = select_global_fields(self.index)
-        has_unbracketed_text = any(
-            self.index.sf_ids[i] == PTX and not self.index.in_page[i]
-            for i in selection
-        )
-        if self.index.page_count > 0 and not has_unbracketed_text:
+        if self.index.page_count > 0 and not self.has_implicit_text():
             self._extra = []
             return self._extra
+        selection = select_global_fields(self.index)
         with self.path.open("rb") as handle:
             fields = _read_fields(handle, self.index, selection)
         pages = extract_pages(fields, self.codepage, self.embed_small_fonts)

@@ -403,3 +403,46 @@ def test_a4_preview_uses_exact_viewport_without_resvg_aspect_rounding(tmp_path, 
     with Image.open(io.BytesIO(result.png)) as image:
         assert image.size == expected
     service.close(handle)
+
+@pytest.mark.parametrize("begin, end", [(0xD3A8DF, 0xD3A9DF), (0xD3A85F, 0xD3A95F)], ids=["overlay", "page-segment"])
+def test_embedded_resource_text_does_not_hide_explicit_preview_or_media(tmp_path, monkeypatch, begin, end):
+    from afpstudio.viewer import renderer
+
+    resource = (sf.structured_field(0xD3A8C6) + sf.structured_field(begin, sf.encode_name("RESOURCE"))
+                + sf.ptx_text([("Synthetic resource", 240)]) + sf.structured_field(end)
+                + sf.structured_field(0xD3A9C6))
+    source = snapshot(tmp_path / "resource.afp", resource + sf.simplex_document(2))
+    extracted = []
+    real_extract = renderer.extract_pages
+
+    def count_replay(fields, *args, **kwargs):
+        extracted.append(sum(field.sf_id == 0xD3A8AF for field in fields))
+        return real_extract(fields, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, "extract_pages", count_replay)
+    service = DocumentService()
+    handle = service.open_source(source)
+    try:
+        assert not handle.diagnostic_only
+        assert handle.page_count == handle.indexed_page_count == 2
+        assert extracted == [], "Opening an indexed AFP must not render resource or page SVGs"
+        assert len(service.preflight(handle)["pages"]) == 2
+        png = service.render_page(handle, 1)
+        assert png.png.startswith(b"\x89PNG")
+        assert extracted == [1]
+    finally:
+        service.close(handle)
+
+
+def test_loose_text_after_overlay_still_requires_diagnostics(tmp_path):
+    resource = (sf.structured_field(0xD3A8DF, sf.encode_name("OVERLAY"))
+                + sf.ptx_text([("Overlay text", 240)]) + sf.structured_field(0xD3A9DF))
+    source = snapshot(tmp_path / "mixed.afp", resource + sf.simplex_document(2)
+                      + sf.ptx_text([("Genuine loose text", 240)]))
+    service = DocumentService()
+    handle = service.open_source(source)
+    try:
+        assert handle.diagnostic_only
+        assert handle.indexed_page_count == 2
+    finally:
+        service.close(handle)
