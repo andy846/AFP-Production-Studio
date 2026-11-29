@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from afpstudio.preflight.call_tray import CallTrayPlan
 from afpstudio.preflight.media import (
     DUPLEX_CONTROL_NAMES,
     MediumMapDefinition,
@@ -131,6 +132,9 @@ class RequestedMedia:
     declared: bool = False
     definition_source: str = "none"
     offset: int | None = None
+    call_tray_status: str = "unresolved"
+    call_tray_selectors: tuple[int, ...] = ()
+    call_tray_evidence: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +154,9 @@ class RequestedMedia:
             "declared": self.declared,
             "definition_source": self.definition_source,
             "offset": self.offset,
+            "call_tray_status": self.call_tray_status,
+            "call_tray_selectors": list(self.call_tray_selectors),
+            "call_tray_evidence": self.call_tray_evidence,
         }
 
 
@@ -192,6 +199,7 @@ class PageMedia:
     resolved: ResolvedMedia
     status: str = STATUS_PASS
     findings: list[Finding] = field(default_factory=list)
+    applicable_medium: MediumMapDefinition | None = field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -230,6 +238,7 @@ class PreflightResult:
     external_form_defs: list[str] = field(default_factory=list)
     parser: str = "studio"
     parse_complete: bool = True
+    call_tray_definitions: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -258,6 +267,7 @@ class PreflightResult:
             "external_form_defs": self.external_form_defs,
             "parser": self.parser,
             "parse_complete": self.parse_complete,
+            "call_tray_definitions": self.call_tray_definitions,
         }
 
 
@@ -489,6 +499,7 @@ def run_preflight(
     parser: str = "studio",
     check_cancelled=None,
     expected_source_digest=None,
+    external_media: dict[Path, MediaAnalysis] | None = None,
 ) -> PreflightResult:
     """Run the full media preflight over an indexed document."""
     path = Path(path)
@@ -513,6 +524,8 @@ def run_preflight(
 
     document_ids = _document_map(index)
     effective = _effective_invokes(index, analysis)
+    call_tray = CallTrayPlan(analysis, external_definitions, external_media)
+    result.call_tray_definitions = call_tray.definitions()
 
     # -- document level findings ----------------------------------------
     if index.truncated:
@@ -638,6 +651,7 @@ def run_preflight(
 
     # -- per page -------------------------------------------------------
     previous_map: str | None = None
+    previous_invoke = None
     for page_index in range(index.page_count):
         if check_cancelled and page_index % 256 == 0:
             check_cancelled()
@@ -679,6 +693,13 @@ def run_preflight(
             if page_index < len(index.page_starts)
             else None
         )
+
+        document_id = document_ids[page_index] if page_index < len(document_ids) else "D1"
+        tray = call_tray.page(record, previous_invoke, document_id, page_offset)
+        requested.call_tray_status = tray.status
+        requested.call_tray_selectors = tray.selectors
+        requested.call_tray_evidence = tray.evidence
+        previous_invoke = record
 
         if record is not None and record.malformed:
             findings.append(
@@ -825,11 +846,7 @@ def run_preflight(
         page = PageMedia(
             page_number=page_number,
             page_index=page_index,
-            document_id=(
-                document_ids[page_index]
-                if page_index < len(document_ids)
-                else "D1"
-            ),
+            document_id=document_id,
             page_group=(
                 analysis.page_groups.get(page_index)
                 if page_index in analysis.page_groups
@@ -838,6 +855,7 @@ def run_preflight(
             offset=page_offset,
             medium_map=invoke_name,
             medium_map_source=map_source,
+            applicable_medium=tray.definition,
             requested=requested,
             resolved=resolved,
             findings=findings,

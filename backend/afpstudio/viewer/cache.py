@@ -21,7 +21,7 @@ class PageCache:
 
     def __init__(self, budget_bytes: int = 64 * 1024 * 1024) -> None:
         self.budget_bytes = max(0, int(budget_bytes))
-        self._items: "OrderedDict[tuple[str, int], tuple[Any, int]]" = (
+        self._items: "OrderedDict[tuple[str, int, str], tuple[Any, int]]" = (
             OrderedDict()
         )
         self._bytes = 0
@@ -38,9 +38,9 @@ class PageCache:
             return len(value)
         return 64
 
-    def get(self, document_id: str, page: int) -> Any | None:
+    def get(self, document_id: str, page: int, *, variant: str = "") -> Any | None:
         """Return the cached value for ``page``, or ``None``."""
-        key = (document_id, page)
+        key = (document_id, page, variant)
         with self._lock:
             if key not in self._items:
                 self.misses += 1
@@ -50,10 +50,10 @@ class PageCache:
             self.hits += 1
             return value
 
-    def put(self, document_id: str, page: int, value: Any) -> None:
+    def put(self, document_id: str, page: int, value: Any, *, variant: str = "") -> None:
         """Store a rendered page, evicting old pages when over budget."""
         size = self._size_of(value)
-        key = (document_id, page)
+        key = (document_id, page, variant)
         with self._lock:
             if key in self._items:
                 old_size = self._items.pop(key)[1]

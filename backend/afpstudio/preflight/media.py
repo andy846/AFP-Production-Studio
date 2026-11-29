@@ -31,11 +31,15 @@ from afpstudio.viewer.index import (
     BFM,
     BMM,
     BNG,
+    BRG,
+    BRS,
     BPG,
     ENG,
     EFM,
     EMM,
     EPG,
+    ERG,
+    ERS,
     IMM,
     MCC,
     MDD,
@@ -49,6 +53,7 @@ from afpstudio.viewer.index import (
 )
 
 # Medium map keywords carried by MMC (MO:DCA medium modification control).
+KWD_MEDIA_SOURCE_SELECTOR_FORMAT = 0xE0
 KWD_MEDIA_SOURCE_SELECTOR = 0xE1
 KWD_MEDIA_TYPE_LOCAL_ID_HIGH = 0xE8
 KWD_MEDIA_TYPE_LOCAL_ID_LOW = 0xE9
@@ -92,6 +97,10 @@ ORIENTATIONS = {
     0x05: "landscape 90 degrees",
 }
 
+# Layout evidence used by the read-only 1-up preview.
+PGP1, PGP2 = 0xD3ACAF, 0xD3B1AF
+SHEET_SPECIAL_FIELDS = frozenset({PGP2, PMC, 0xD3B1DF, 0xD3ABD8, 0xD3A088, 0xD3A7A8})
+
 #: Fields the media walk needs. Everything else in the file is ignored.
 MEDIA_FIELDS = frozenset(
     {
@@ -99,6 +108,10 @@ MEDIA_FIELDS = frozenset(
         EDT,
         BNG,
         ENG,
+        BRG,
+        ERG,
+        BRS,
+        ERS,
         BPG,
         BMM,
         EMM,
@@ -112,7 +125,7 @@ MEDIA_FIELDS = frozenset(
         MMT,
         MMD,
         PGD,
-        PMC,
+        PMC, PGP1,
     }
 )
 
@@ -250,6 +263,21 @@ class MediumModification:
 
 
 @dataclass
+class FormMapScope:
+    """Physical identity and placement, including for a nameless BFM."""
+
+    name: str | None
+    offset: int
+    placement: str
+    resource_group_offset: int | None = None
+    resource_offset: int | None = None
+    document_id: str | None = None
+    begin_valid: bool = False
+    end_offset: int | None = None
+    complete: bool = False
+
+
+@dataclass
 class MediumMapDefinition:
     """A medium map: one named choice of sheet and destination."""
 
@@ -261,7 +289,17 @@ class MediumMapDefinition:
     modification: MediumModification | None = None
     modifications: dict[int, MediumModification] = field(default_factory=dict)
     media_types: dict[int, str] = field(default_factory=dict)
+    media_types_valid: bool = True
     media_destinations: dict[int, str] = field(default_factory=dict)
+    form_scope: FormMapScope | None = None
+    document_id: str | None = None
+    complete: bool = False
+    adjacent_imm_offset: int | None = None
+    default_positions: list[bool] = field(default_factory=list)
+    descriptor_controls: list[tuple[bool, int | None]] = field(default_factory=list)
+    simple_begin: bool = False
+    call_tray_copy_fields: list[tuple[int, list[CopyCountGroup], bool]] = field(default_factory=list)
+    call_tray_modification_fields: list[tuple[int, MediumModification | None, bool]] = field(default_factory=list)
 
     @property
     def total_copies(self) -> int | None:
@@ -295,6 +333,7 @@ class InvokeRecord:
     medium_map_page_number: int | None = None
     orientation: str | None = None
     malformed: bool = False
+    call_tray_valid: bool = True
 
 
 @dataclass
@@ -311,6 +350,10 @@ class MediaAnalysis:
     documents: int = 0
     warnings: list[dict] = field(default_factory=list)
     unsupported: list[dict] = field(default_factory=list)
+    form_scopes: list[FormMapScope] = field(default_factory=list)
+    medium_map_definitions: list[MediumMapDefinition] = field(default_factory=list)
+    has_special_sheet_controls: bool = False
+    has_unscoped_page_position: bool = False
 
     def definition(self, name: str) -> MediumMapDefinition | None:
         return self.medium_maps.get(name)
@@ -388,7 +431,7 @@ def parse_modification(data: bytes) -> MediumModification:
     )
 
 
-def _parse_map_entries(data: bytes, fqn_type: int) -> dict[int, str]:
+def _parse_map_entries(data: bytes, fqn_type: int, *, strict=False) -> dict[int, str]:
     """Decode an MMT or MMD payload into {local id: name}."""
     entries: dict[int, str] = {}
     pos = 0
@@ -399,9 +442,13 @@ def _parse_map_entries(data: bytes, fqn_type: int) -> dict[int, str]:
         local_id = data[pos + 2]
         group = data[pos + 8 : pos + group_length]
         name = _fqn_name(group, fqn_type)
+        if strict and (not name or local_id in entries):
+            raise MediaParseError("Incomplete or duplicate media type declaration.")
         if name:
             entries[local_id] = name
         pos += group_length
+    if strict and (not entries or pos != len(data)):
+        raise MediaParseError("Incomplete media type declaration.")
     return entries
 
 
@@ -450,15 +497,20 @@ def imm_triplets(data: bytes) -> list[tuple[int, bytes]]:
     return triplets
 
 
-def _medium_map_page_number(data: bytes) -> int | None:
-    for triplet_id, payload in imm_triplets(data):
+def _begin_form_map_is_framed(data: bytes) -> bool:
+    # An omitted name uses an empty payload. A present name occupies eight bytes.
+    return not data or 8 + sum(len(payload) + 2 for _, payload in imm_triplets(data)) == len(data)
+
+
+def _medium_map_page_number(triplets: list[tuple[int, bytes]]) -> int | None:
+    for triplet_id, payload in triplets:
         if triplet_id == TRIPLET_MEDIUM_MAP_PAGE_NUMBER and len(payload) >= 4:
             return int.from_bytes(payload[:4], "big")
     return None
 
 
-def _orientation(data: bytes) -> str | None:
-    for triplet_id, payload in imm_triplets(data):
+def _orientation(triplets: list[tuple[int, bytes]]) -> str | None:
+    for triplet_id, payload in triplets:
         if triplet_id == TRIPLET_MEDIUM_ORIENTATION and payload:
             return ORIENTATIONS.get(payload[0], f"orientation 0x{payload[0]:02X}")
     return None
@@ -467,10 +519,15 @@ def _orientation(data: bytes) -> str | None:
 def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> MediaAnalysis:
     """Walk the media controls of an indexed document."""
     analysis = MediaAnalysis()
-    form_map_stack: list[str | None] = []
+    form_map_stack: list[FormMapScope] = []
     medium_map_stack: list[MediumMapDefinition] = []
     page_group_stack: list[str] = []
-    current_form_map: str | None = None
+    resource_groups: list[int] = []
+    resources: list[int] = []
+    closed_groups: dict[int, int] = {}
+    closed_resources: dict[int, int] = {}
+    first_document_offset: int | None = None
+    document_id: str | None = None
     page = -1
 
     with path.open("rb") as handle:
@@ -478,6 +535,8 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
             if check_cancelled and i % 256 == 0:
                 check_cancelled()
             sf_id = index.sf_ids[i]
+            if sf_id in SHEET_SPECIAL_FIELDS or (sf_id == BPG and (index.flags[i] or index.lengths[i] not in (9, 17))):
+                analysis.has_special_sheet_controls = True
             if sf_id == BPG:
                 page += 1
                 if page_group_stack:
@@ -490,13 +549,35 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
             if sf_id not in MEDIA_FIELDS:
                 continue
 
-            handle.seek(index.offsets[i] + 9)
+            offset = int(index.offsets[i])
+            if sf_id == BRG:
+                resource_groups.append(offset)
+                continue
+            if sf_id == BRS:
+                resources.append(offset)
+                continue
+            if sf_id == ERG:
+                if resource_groups:
+                    closed_groups[resource_groups.pop()] = offset
+                continue
+            if sf_id == ERS:
+                if resources:
+                    closed_resources[resources.pop()] = offset
+                continue
+
+            handle.seek(offset + 9)
             data = handle.read(max(0, index.lengths[i] - 9))
+            # An extended, segmented, or padded field needs separate payload handling.
+            plain_payload = not (index.flags[i] & 0x31)
 
             if sf_id == BDT:
+                if first_document_offset is None:
+                    first_document_offset = offset
                 analysis.documents += 1
+                document_id = f"D{analysis.documents}"
                 page_group_stack.clear()
             elif sf_id == EDT:
+                document_id = None
                 page_group_stack.clear()
             elif sf_id == BNG:
                 name = index.token_at(i)
@@ -504,23 +585,59 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                     page_group_stack.append(name)
             elif sf_id == BFM:
                 name = index.token_at(i) or ""
-                current_form_map = name or None
-                form_map_stack.append(current_form_map)
+                placement = "outside print-file prefix"
+                if not analysis.documents and page == -1 and not form_map_stack:
+                    if not resource_groups and not resources:
+                        placement = "print-file prefix"
+                    elif len(resource_groups) == len(resources) == 1:
+                        placement = "print-file resource group"
+                    elif not resource_groups and len(resources) == 1:
+                        placement = "standalone resource envelope"
+                if document_id and not resources and not resource_groups and not index.in_page[i]:
+                    placement = "document-local form"
+                scope = FormMapScope(
+                    name=name or None, offset=offset, placement=placement,
+                    resource_group_offset=resource_groups[-1] if resource_groups else None,
+                    resource_offset=resources[-1] if resources else None,
+                    document_id=document_id,
+                    begin_valid=plain_payload and _begin_form_map_is_framed(data),
+                )
+                form_map_stack.append(scope)
+                analysis.form_scopes.append(scope)
                 analysis.form_map_count += 1
                 if name:
                     analysis.form_maps.append(name)
             elif sf_id == EFM:
                 if form_map_stack:
-                    form_map_stack.pop()
+                    scope = form_map_stack.pop()
+                    scope.end_offset = offset
+                    end_name = _name_of(data)
+                    scope.complete = (
+                        scope.begin_valid and plain_payload and len(data) in (0, 8)
+                        and (not end_name or end_name == scope.name or data[:2] == b"\xFF\xFF")
+                        and scope.document_id == document_id and not index.in_page[i]
+                        and not medium_map_stack
+                        and scope.resource_offset == (resources[-1] if resources else None)
+                        and scope.resource_group_offset == (resource_groups[-1] if resource_groups else None)
+                    )
                 else:
-                    analysis.warnings.append({"code": "UNMATCHED_FORM_MAP_END", "offset": int(index.offsets[i]), "message": "End Form Map has no matching begin."})
-                current_form_map = form_map_stack[-1] if form_map_stack else None
+                    analysis.warnings.append({"code": "UNMATCHED_FORM_MAP_END", "offset": offset, "message": "End Form Map has no matching begin."})
             elif sf_id == BMM:
                 name = index.token_at(i) or ""
+                scope = form_map_stack[-1] if form_map_stack else None
+                map_document = None
+                if scope is not None:
+                    if scope.placement == "document-local form":
+                        map_document = scope.document_id
+                elif not resources and not resource_groups and not index.in_page[i]:
+                    map_document = document_id
                 definition = MediumMapDefinition(
-                    name=name, offset=index.offsets[i], form_map=current_form_map
+                    name=name, offset=offset, form_map=scope.name if scope else None,
+                    form_scope=scope, document_id=map_document,
+                    simple_begin=plain_payload and len(data) == 8,
                 )
                 medium_map_stack.append(definition)
+                analysis.medium_map_definitions.append(definition)
                 if name:
                     if name in analysis.medium_maps or name in analysis.ambiguous_maps:
                         analysis.medium_maps.pop(name, None)
@@ -537,9 +654,26 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                     )
             elif sf_id == EMM:
                 if medium_map_stack:
-                    medium_map_stack.pop()
+                    definition = medium_map_stack.pop()
+                    end_name = _name_of(data)
+                    definition.complete = plain_payload and (not end_name or end_name == definition.name)
+                    if i + 1 < index.field_count and index.sf_ids[i + 1] == IMM:
+                        definition.adjacent_imm_offset = int(index.offsets[i + 1])
+            elif sf_id == PGP1:
+                if medium_map_stack:
+                    positions = medium_map_stack[-1].default_positions
+                    positions.append(plain_payload and data == b"\0" * 6 and not index.in_page[i])
+                else:
+                    analysis.has_unscoped_page_position = True
             elif sf_id == MDD:
                 if medium_map_stack:
+                    extra = data[13:]
+                    ordinary_orientation = (len(extra) == 3 and extra[:2] == bytes((3, TRIPLET_MEDIUM_ORIENTATION))
+                                            and extra[2] in (0, 1))
+                    medium_map_stack[-1].descriptor_controls.append((
+                        plain_payload and not index.in_page[i] and (not extra or ordinary_orientation),
+                        extra[2] if ordinary_orientation else None,
+                    ))
                     try:
                         medium_map_stack[-1].descriptor = parse_medium_descriptor(
                             data
@@ -554,7 +688,11 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                         )
             elif sf_id == MCC:
                 if medium_map_stack:
-                    medium_map_stack[-1].copy_counts = parse_copy_counts(data)
+                    definition = medium_map_stack[-1]
+                    definition.copy_counts = parse_copy_counts(data)
+                    definition.call_tray_copy_fields.append(
+                        (offset, definition.copy_counts, plain_payload and bool(data) and len(data) % 6 == 0)
+                    )
             elif sf_id == PGD:
                 if page >= 0 and index.in_page[i]:
                     try:
@@ -571,13 +709,16 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                         )
             elif sf_id == MMC:
                 if medium_map_stack:
+                    definition = medium_map_stack[-1]
                     try:
                         modification = parse_modification(data)
-                        medium_map_stack[-1].modification = modification
-                        medium_map_stack[-1].modifications[
-                            modification.identifier
-                        ] = modification
+                        definition.modification = modification
+                        definition.modifications[modification.identifier] = modification
+                        definition.call_tray_modification_fields.append(
+                            (offset, modification, plain_payload and len(data) % 2 == 0)
+                        )
                     except MediaParseError as exc:
+                        definition.call_tray_modification_fields.append((offset, None, False))
                         analysis.warnings.append(
                             {
                                 "code": "MEDIUM_MODIFICATION_INVALID",
@@ -588,7 +729,14 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
             elif sf_id == MMT:
                 entries = _parse_map_entries(data, FQN_TYPE_MEDIA_TYPE)
                 if medium_map_stack:
-                    medium_map_stack[-1].media_types.update(entries)
+                    definition = medium_map_stack[-1]
+                    try:
+                        strict_entries = _parse_map_entries(data, FQN_TYPE_MEDIA_TYPE, strict=True)
+                        if not plain_payload or strict_entries.keys() & definition.media_types.keys():
+                            definition.media_types_valid = False
+                    except MediaParseError:
+                        definition.media_types_valid = False
+                    definition.media_types.update(entries)
                 else:
                     analysis.unsupported.append(
                         {
@@ -617,6 +765,12 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                     )
             elif sf_id == IMM:
                 name = _name_of(data)
+                triplets = imm_triplets(data)
+                framed = 8 + sum(len(payload) + 2 for _, payload in triplets) == len(data)
+                call_tray_valid = (
+                    plain_payload and framed and not form_map_stack and not medium_map_stack
+                    and not resource_groups and not resources
+                )
                 analysis.invokes.append(
                     InvokeRecord(
                         name=name,
@@ -624,12 +778,33 @@ def analyse_media(index: DocumentIndex, path: Path, check_cancelled=None) -> Med
                         page=page if index.in_page[i] else None,
                         level="page" if index.in_page[i] else "document",
                         in_page=bool(index.in_page[i]),
-                        medium_map_page_number=_medium_map_page_number(data),
-                        orientation=_orientation(data),
+                        medium_map_page_number=_medium_map_page_number(triplets),
+                        orientation=_orientation(triplets),
                         malformed=not name,
+                        call_tray_valid=call_tray_valid,
                     )
                 )
 
+    print_start = first_document_offset
+    if index.page_starts:
+        first_page = index.page_starts[0]
+        print_start = first_page if print_start is None else min(print_start, first_page)
+    for scope in analysis.form_scopes:
+        if not scope.complete or scope.placement == "document-local form":
+            continue
+        end = scope.end_offset
+        if scope.resource_offset is not None:
+            resource_end = closed_resources.get(scope.resource_offset)
+            wrapper_end = (
+                resource_end if scope.resource_group_offset is None
+                else closed_groups.get(scope.resource_group_offset)
+            )
+            if end is None or resource_end is None or wrapper_end is None or not end < resource_end <= wrapper_end:
+                scope.complete = False
+                continue
+            end = wrapper_end
+        if scope.placement != "outside print-file prefix" and print_start is not None:
+            scope.complete = end is not None and end < print_start
     return analysis
 
 
@@ -641,6 +816,11 @@ def load_form_definitions(path: Path) -> dict[str, MediumMapDefinition]:
     ticket. Loading one here lets the preflight resolve a medium map that
     the document invokes but does not declare.
     """
+    return analyse_external_form(path).medium_maps
+
+
+def analyse_external_form(path: Path) -> MediaAnalysis:
+    # Keep the whole external form alongside its legacy named-map index.
     from afpstudio.viewer.index import build_index
 
     path = Path(path)
@@ -648,4 +828,4 @@ def load_form_definitions(path: Path) -> dict[str, MediumMapDefinition]:
     analysis = analyse_media(index, path)
     if analysis.ambiguous_maps:
         raise MediaParseError("External form definition contains duplicate medium map names.")
-    return analysis.medium_maps
+    return analysis

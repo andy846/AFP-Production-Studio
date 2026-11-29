@@ -108,20 +108,31 @@ def _read_fields(
     return fields
 
 
-class TextSearchReplay:
-    """One search's bounded cache and cumulative replay budget."""
+class PageResourceCache:
+    """Bounded shared resources for one scan or export of a source snapshot."""
 
-    def __init__(self, path, index):
+    def __init__(self, path, index, *, inline_fonts=None, preview_inline_fonts=False):
         self.index = index
         self.shared = select_global_fields(index)
+        self.inline_fonts = inline_fonts.faces if inline_fonts else None
+        self.preview_inline_fonts = preview_inline_fonts
+        if inline_fonts and inline_fonts.container_fields:
+            self.shared = [i for i in self.shared if i not in inline_fonts.container_fields]
         self.shared_bytes = sum(index.lengths[i] for i in self.shared)
         self.cached = {}
         self.fonts = {}
-        self.bytes_left = 512 * 1024 * 1024
-        self.fields_left = 2_000_000
         if self.shared_bytes <= 16 * 1024 * 1024 and len(self.shared) <= 100_000:
             with path.open("rb") as handle:
-                self.cached = dict(zip(self.shared, _read_fields(handle, index, self.shared)))
+                self.cached = dict(zip(self.shared, _read_fields(handle, index, self.shared), strict=True))
+
+
+class TextSearchReplay(PageResourceCache):
+    """One search's cumulative replay budget."""
+
+    def __init__(self, path, index):
+        super().__init__(path, index)
+        self.bytes_left = 512 * 1024 * 1024
+        self.fields_left = 2_000_000
 
     def allow_page(self, page):
         bounds = self.index.fields_for_page(page)
@@ -148,11 +159,12 @@ class PageRenderer:
         self._shared_fields: list[int] | None = None
         self._implicit_text: bool | None = None
 
-    def replay_fields(self, page: int) -> list[int]:
+    def replay_fields(self, page: int, *, shared=None) -> list[int]:
         """Merge document state with one page without rescanning every page."""
-        if self._shared_fields is None:
-            self._shared_fields = select_global_fields(self.index)
-        shared = self._shared_fields
+        if shared is None:
+            if self._shared_fields is None:
+                self._shared_fields = select_global_fields(self.index)
+            shared = self._shared_fields
         bounds = self.index.fields_for_page(page)
         low = bisect_left(shared, bounds.start)
         high = bisect_left(shared, bounds.stop, lo=low)
@@ -253,15 +265,21 @@ class PageRenderer:
                 "warnings": len(warnings), "warning_details": warnings,
                 "coverage": "preview_text_runs_not_production_verified"}
 
-    def render(self, page: int) -> str:
+    def render(self, page: int, *, resources: PageResourceCache | None = None) -> str:
         """Return the SVG for the given zero based page number."""
         if page < 0:
             raise RenderError(f"Page {page} is outside the document.")
         if page < self.index.page_count:
-            selection = self.replay_fields(page)
+            if resources is not None and resources.index is not self.index:
+                raise RenderError("Page resources belong to a different AFP index.")
+            selection = self.replay_fields(page, shared=resources.shared if resources is not None else None)
+            cache = resources if resources is not None and resources.cached else None
             with self.path.open("rb") as handle:
-                fields = _read_fields(handle, self.index, selection)
-            pages = extract_pages(fields, self.codepage, self.embed_small_fonts)
+                fields = _read_fields(handle, self.index, selection, cache.cached if cache else None)
+            pages = extract_pages(fields, self.codepage, self.embed_small_fonts,
+                                  font_resource_cache=cache.fonts if cache else None,
+                                  inline_fonts=resources.inline_fonts if resources is not None else None,
+                                  preview_inline_fonts=resources is not None and resources.preview_inline_fonts)
             if not pages:
                 raise RenderError("No renderable page was produced.")
             # Only the requested page bracket survives the replay, so the

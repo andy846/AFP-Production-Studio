@@ -51,6 +51,26 @@ def test_decode_trn_ebcdic() -> None:
     assert _decode_trn("John".encode("cp500")) == "John"
 
 
+def test_mdr_unicode_font_decodes_cjk_without_latin_byte_heuristic() -> None:
+    triplets = bytes.fromhex("108b002000a000a00000000300010000 0502be0001 0902de00c1d9c9c1d3")
+    mdr = (len(triplets) + 2).to_bytes(2, "big") + triplets
+    state = _TextState(parse_mdr_fonts(mdr))
+    state.font_id = 1
+    page = Page()
+    text = "中文測試"
+    state.apply(ControlSequence(0xDA, text.encode("utf-16-be")), page)
+    assert [run.text for run in page.texts] == [text]
+    assert {issue["code"] for issue in page.render_issues} == {"TRUETYPE_FONT_NOT_VERIFIED"}
+    state.apply(ControlSequence(0xDA, b"\xd8\x00"), page)
+    assert [run.text for run in page.texts] == [text]
+    assert "TEXT_NOT_FULLY_RENDERED" in {issue["code"] for issue in page.render_issues}
+
+    # A presentation encoding override prevents assuming the UTF-16 default.
+    triplets += bytes.fromhex("065000007807")
+    mdr = (len(triplets) + 2).to_bytes(2, "big") + triplets
+    assert not parse_mdr_fonts(mdr)[1].utf16_text
+
+
 def test_control_sequence_names() -> None:
     assert "TRN" in ControlSequence(cs_type=0xDA, params=b"").name
     assert "Unknown" in ControlSequence(cs_type=0x10, params=b"").name

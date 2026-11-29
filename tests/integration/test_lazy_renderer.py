@@ -84,6 +84,38 @@ def test_lazy_rendering_matches_upstream_over_the_corpus(corpus_dir):
     assert checked_pages > 0
 
 
+def test_production_pdf_reuses_font_resources_with_identical_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from readafp import ptoca
+
+    from afpstudio.document_model.model import DocumentStore
+    from afpstudio.engineering.pdf_export import export_pdf
+    from afpstudio.services.production_pdf import render_pdf
+
+    content = sf.structured_field(0xD3EE9B, bytes.fromhex("2bd3 04c70078 04d30078 04750001 06e4005a000c"))
+    page = sf.bpg() + sf.pgd(25.4, 38.1) + content + sf.epg()
+    path = tmp_path / "example.afp"
+    path.write_bytes(sf.bdt() + page * 3 + sf.edt())
+    document = DocumentStore().open(path)
+    expected = tmp_path / "expected.pdf"
+    result = tmp_path / "result.pdf"
+    export_pdf(document, expected, dpi=300, strict=True, standalone=True)
+    original = ptoca.parse_fonts
+    calls = []
+
+    def counting(fields):
+        calls.append(True)
+        return original(fields)
+
+    monkeypatch.setattr(ptoca, "parse_fonts", counting)
+    context = SimpleNamespace(check_cancelled=lambda: None, progress=lambda *_: None)
+    report = render_pdf(document, result, None, 2_000_000_000, context)
+    assert report["page_count"] == 3
+    assert result.read_bytes() == expected.read_bytes()
+    assert len(calls) == 1
+
+
 def test_a_document_is_not_rendered_before_it_is_asked_for(tmp_path):
     """Opening a document must not render every page."""
     from afpstudio.testing import synthetic

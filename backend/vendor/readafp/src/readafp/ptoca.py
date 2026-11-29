@@ -16,6 +16,7 @@ Reference: PTOCA Reference, AFPC-0009-04 (docs/specs/ptoca-reference-04.pdf).
 """
 
 import logging
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -26,6 +27,7 @@ from readafp.goca import GocaGraphic, draw_goca
 from readafp.ioca import cmyk_jpeg_bands, image_blob, parse_image_segment
 from readafp.parser import StructuredField, SF_NAMES
 from readafp.triplets import (
+    codec_for_cpgid,
     codec_for_codepage_name,
     iter_triplets,
     mcf1_coded_font_names,
@@ -125,6 +127,11 @@ class FontInfo:
     # font declares one; resolved to L-units at render time (needs page upi).
     size_pt: Optional[float] = None
     notes: List[FidelityNote] = field(default_factory=list)
+    data_object_font: bool = False
+    utf16_text: bool = False
+    inline_name: Optional[str] = None
+    horizontal_size: int = 0
+    character_rotation: int = 0
 
 
 @dataclass
@@ -149,6 +156,7 @@ class TextRun:
     space_width: Optional[int] = None
     notes: List[FidelityNote] = field(default_factory=list)
     preview_only: bool = False  # visible placeholder, not extracted text
+    outlines: Optional[tuple] = None  # scale x, scale y, (inline offset, path) pairs
 
 
 @dataclass
@@ -451,14 +459,30 @@ def parse_mdr_fonts(data: bytes) -> Dict[int, FontInfo]:
         name: Optional[str] = None
         size: Optional[int] = None
         local_id: Optional[int] = None
+        name_codec = None
+        data_object_font = unicode_font = False
+        encoding_override = False
+        horizontal_size = character_rotation = 0
         for tid, tdata in iter_triplets(data[pos + 2 : pos + group_len]):
-            if tid == 0x02 and len(tdata) >= 3:
-                if tdata[0] == 0xDE:
-                    name = _decode_trn(tdata[2:]).strip()
+            if tid in (0x20, 0x50) or (tid == 0x02 and tdata[:1] == b"\x85"):
+                encoding_override = True
+            if tid == 0x01 and len(tdata) == 4:
+                name_codec = codec_for_cpgid(_u16(tdata, 2))
+            elif tid == 0x02 and len(tdata) >= 3:
+                if tdata[:2] == b"\xde\0":
+                    try:
+                        name = (tdata[2:].decode(name_codec) if name_codec else _decode_trn(tdata[2:])).strip()
+                    except UnicodeDecodeError:
+                        name = None
                 elif tdata[0] == 0xBE:
                     local_id = tdata[-1]
             elif tid == 0x8B and len(tdata) >= 4:
                 size = _u16(tdata, 2)
+                # TrueType/OpenType technology with Microsoft's Unicode cmap.
+                data_object_font = tdata[1] == 0x20
+                unicode_font = data_object_font and tdata[8:12] == b"\0\3\0\1"
+                if unicode_font:
+                    horizontal_size, character_rotation = _u16(tdata, 4), _u16(tdata, 6)
         if local_id is not None:
             family = name or "Arial"
             weight = "normal"
@@ -466,7 +490,11 @@ def parse_mdr_fonts(data: bytes) -> Dict[int, FontInfo]:
                 if marker in family:
                     family = family.replace(marker, "")
                     weight = "bold"
-            fonts[local_id] = FontInfo(family=family, weight=weight, size=size)
+            fonts[local_id] = FontInfo(family=family, weight=weight, size=size,
+                                       data_object_font=data_object_font,
+                                       utf16_text=unicode_font and not encoding_override,
+                                       inline_name=name if unicode_font and not encoding_override else None,
+                                       horizontal_size=horizontal_size, character_rotation=character_rotation)
         pos += group_len
     return fonts
 
@@ -541,6 +569,8 @@ class _TextState:
         embedded_text_fonts: Optional[Dict[int, _EmbeddedFont]] = None,
         embed_small_fonts: bool = False,
         coded_raster_fonts: Optional[Dict[int, _FixedCodedFont]] = None,
+        inline_fonts: Optional[dict] = None,
+        preview_inline_fonts: bool = False,
     ) -> None:
         self.codepage = codepage
         # When True, small embedded raster fonts (below the display-size gate)
@@ -573,6 +603,14 @@ class _TextState:
         # STO inline direction as clockwise degrees (0=right,90=down,
         # 180=left,270=up); also determines coordinate axis mapping.
         self.orientation: int = 0
+        self.try_inline_fonts = inline_fonts is not None or preview_inline_fonts
+        self.preview_inline_fonts = preview_inline_fonts
+        self.inline_fonts = inline_fonts or {}
+        self.inline_orientation_verified = True
+        self.inline_page_units_verified = False
+        self.inline_text_geometry: tuple[int, bytes] | None = None
+        self.inline_position_verified = False
+        self.baseline_position_verified = False
         # Keep the caller's dict: it may be filled by MDRs seen later
         # (the page's AEG comes after BPG).
         self.fonts = fonts if fonts is not None else {}
@@ -581,10 +619,12 @@ class _TextState:
         t, p = cs.cs_type, cs.params
         if t == 0xC6 and len(p) >= 2:  # AMI (DSPLCMNT is SBIN per PTOCA)
             self.i = _s16(p)
+            self.inline_position_verified = True
         elif t == 0xC8 and len(p) >= 2:  # RMI
             self.i += _s16(p)
         elif t == 0xD2 and len(p) >= 2:  # AMB (DSPLCMNT is SBIN per PTOCA)
             self.b = _s16(p)
+            self.baseline_position_verified = True
         elif t == 0xD4 and len(p) >= 2:  # RMB
             self.b += _s16(p)
         elif t == 0xC0 and len(p) >= 2:  # SIM
@@ -611,6 +651,12 @@ class _TextState:
             # Standard values: 0=right, 11520=90°CW=down, 23040=180°=left,
             # 34560=270°CW=up.  Position resets to the page origin.
             self.orientation = (_u16(p) // 128) % 360
+            self.inline_orientation_verified = (
+                len(p) == 4 and self.orientation in (0, 90, 180, 270)
+                and _u16(p) == self.orientation * 128
+                and _u16(p, 2) == ((self.orientation + 90) % 360) * 128
+            )
+            self.inline_position_verified = self.baseline_position_verified = False
             if self.orientation not in (0, 90, 180, 270):
                 _render_issue(page, "TEXT_ROTATION_APPROXIMATION", self.field_offset,
                               "This text orientation is not fully supported.")
@@ -627,12 +673,20 @@ class _TextState:
                     if info.size_pt else 0)
                 or max(page.units_per_inch // 6, 8)
             )
+            verify_inline = self.try_inline_fonts and info.data_object_font
+            if verify_inline and (not info.utf16_text or self.font_id in self.font_codepages):
+                if not self.preview_inline_fonts:
+                    _render_issue(page, "TRUETYPE_FONT_NOT_VERIFIED", self.field_offset,
+                                  "The data-object font uses an unsupported source encoding.")
+                    return
+                self._preview_font_fallback(page)
+                verify_inline = False
             coded = self.coded_raster_fonts.get(self.font_id)
-            if coded is not None:
+            if not verify_inline and coded is not None:
                 self._emit_coded_raster(page, p, coded, size)
                 return
             emb = self.embedded_text_fonts.get(self.font_id)
-            if emb is not None:
+            if not verify_inline and emb is not None:
                 drawn = (
                     self._emit_embedded_outlines(page, p, emb, size)
                     if emb.outline_glyphs
@@ -646,7 +700,33 @@ class _TextState:
             # Default size is ~12pt in the page's own resolution (1440/inch
             # gives 240; FOP emits 240/inch where 12pt is just 40).
             cp = self.font_codepages.get(self.font_id, self.codepage)
-            text, n_stripped, used_codec, n_sub = _decode_trn_counted(p, cp)
+            if info.utf16_text and self.font_id not in self.font_codepages:
+                used_codec, n_sub = "utf-16-be", 0
+                try:
+                    decoded = p.decode(used_codec)
+                except UnicodeDecodeError:
+                    _render_issue(page, "TEXT_NOT_FULLY_RENDERED", self.field_offset,
+                                  "A TrueType text run contains invalid UTF-16.")
+                    return
+                text = _strip_controls(decoded)
+                n_stripped = len(decoded) - len(text)
+                if verify_inline and decoded:
+                    face = self.inline_fonts.get(info.inline_name)
+                    if face is not None and not n_stripped and self._emit_inline_font(page, text, info, face):
+                        return
+                    if self.preview_inline_fonts:
+                        self._preview_font_fallback(page)
+                    else:
+                        _render_issue(page, "TRUETYPE_FONT_NOT_VERIFIED", self.field_offset,
+                                      "The inline TrueType glyphs or positioning could not be verified.")
+                # The Unicode declaration makes these runs readable in preview.
+                # Keep newly decoded runs out of strict PDF output until the
+                # renderer can reconcile their shapes with the source font.
+                if not self.preview_inline_fonts and text and not text.isascii() and text != _decode_trn(p, cp):
+                    _render_issue(page, "TRUETYPE_FONT_NOT_VERIFIED", self.field_offset,
+                                  "The preview cannot verify the source TrueType font's glyphs and metrics.")
+            else:
+                text, n_stripped, used_codec, n_sub = _decode_trn_counted(p, cp)
             if n_stripped or n_sub:
                 _render_issue(page, "TEXT_NOT_FULLY_RENDERED", self.field_offset,
                               "Some characters could not be decoded or displayed as requested.")
@@ -725,13 +805,82 @@ class _TextState:
                 else size * _CHAR_ADVANCE_RATIO
             )
             self.i += int(glyph_adv + space_adv)
-        elif t == 0xE4 and len(p) >= 2:  # DIR: horizontal rule
-            self._add_rule(page, p, axis="I")
-        elif t == 0xE6 and len(p) >= 2:  # DBR: vertical rule
-            self._add_rule(page, p, axis="B")
+            if text:
+                self.inline_position_verified = False
+        elif t in (0xE4, 0xE6) and len(p) >= 2:  # DIR / DBR
+            if self.inline_fonts and self.orientation:
+                _render_issue(page, "TEXT_ROTATION_APPROXIMATION", self.field_offset,
+                              "A rotated text rule could not be positioned reliably.")
+            self._add_rule(page, p, axis="I" if t == 0xE4 else "B")
         elif t != 0xF8:
             _render_issue(page, "PTOCA_PARTIAL", self.field_offset,
                           f"Text control 0x{t:02X} is unsupported or malformed; positioning or visibility may differ.")
+
+    def _preview_font_fallback(self, page):
+        code = "TRUETYPE_PREVIEW_APPROXIMATION"
+        if not any(issue["code"] == code for issue in page.render_issues):
+            _render_issue(page, code, self.field_offset,
+                          "The original TrueType text could not be drawn reliably. "
+                          "Preview may display a substitute font.")
+
+    def _emit_inline_font(self, page, text, info, face):
+        # Existing PTOCA handles rotations approximately. Only use its
+        # coordinates here after explicit placement in supported I/B axes.
+        if (not self.inline_position_verified or not self.baseline_position_verified
+                or not self.inline_orientation_verified or not info.size or info.character_rotation
+                or self.wrap_width is not None or not self._matches_page_geometry(page)):
+            return False
+        scale_y = info.size * page.units_per_inch / (1440 * face.units)
+        scale_x = (info.horizontal_size or info.size) * page.units_per_inch / (1440 * face.units)
+        dx = 0.0
+        paths = []
+        for char in text:
+            if (unicodedata.category(char).startswith("M")
+                    or unicodedata.bidirectional(char) in {"R", "AL", "AN"}):
+                return False
+            glyph = face.glyph(char)
+            if glyph is None:
+                return False
+            shape, width = glyph
+            if shape:
+                paths.append((dx, shape))
+            if char in {" ", "\N{NO-BREAK SPACE}"} and self.space_increment not in (None, 0x8000):
+                if self.space_increment > 0x7FFF:
+                    return False
+                dx += self.space_increment
+            else:
+                dx += width * scale_x
+        if paths:
+            if len(page.texts) >= MAX_RUNS_PER_PAGE:
+                page.truncated = True
+                return True
+            x, y = {
+                0: (self.i, self.b),
+                90: (page.width - self.b, self.i),
+                180: (page.width - self.i, page.height - self.b),
+                270: (self.b, page.height - self.i),
+            }[self.orientation]
+            page.texts.append(TextRun(x=x, y=y, text=text, color=self.color, font_id=self.font_id,
+                                      font_size=round(scale_y * face.units), orientation=self.orientation,
+                                      src=self.field_offset, fit=False, outlines=(scale_x, scale_y, paths)))
+        self.i += round(dx)
+        return True
+
+    def _matches_page_geometry(self, page: Page) -> bool:
+        # Scope exact placement to text and page coordinate spaces that match.
+        if not self.inline_page_units_verified:
+            return False
+        if self.inline_text_geometry is None:
+            return True
+        field, data = self.inline_text_geometry
+        units = page.units_per_inch * 10
+        if data[:2] != bytes(2) or (_u16(data, 2), _u16(data, 4)) != (units, units):
+            return False
+        if field == 0xD3A69B and len(data) in (10, 12):  # PTD format 1
+            return (_u16(data, 6), _u16(data, 8)) == (page.width, page.height)
+        if field == 0xD3B19B and len(data) in (12, 14):  # PTD format 2 without initial conditions
+            return (int.from_bytes(data[6:9], "big"), int.from_bytes(data[9:12], "big")) == (page.width, page.height)
+        return False
 
     def _add_rule(self, page: Page, p: bytes, axis: str) -> None:
         if len(page.rules) >= MAX_RUNS_PER_PAGE:
@@ -1341,7 +1490,8 @@ def _render_issue(page, code, offset, message):
 def extract_pages(
     fields: List[StructuredField], codepage: str = "cp500",
     embed_small_fonts: bool = False,
-    *, font_resource_cache: Optional[dict] = None,
+    *, font_resource_cache: Optional[dict] = None, inline_fonts: Optional[dict] = None,
+    preview_inline_fonts: bool = False,
 ) -> List[Page]:
     """Walk a parsed document and build a rough page model per BPG...EPG.
 
@@ -1491,7 +1641,7 @@ def extract_pages(
             elif pgd_default:
                 current.width, current.height, current.units_per_inch = pgd_default
             state = _TextState(fonts, codepage, font_codepages, embedded_text_fonts,
-                               embed_small_fonts, coded_raster_fonts)
+                               embed_small_fonts, coded_raster_fonts, inline_fonts, preview_inline_fonts)
         elif f.sf_id == 0xD3A95F:  # EPS
             if captures and captures[-1][-1] == "segment":
                 if segment_name and current is not None:
@@ -1661,7 +1811,7 @@ def extract_pages(
             elif pgd_default:
                 current.width, current.height, current.units_per_inch = pgd_default
             state = _TextState(fonts, codepage, font_codepages, embedded_text_fonts,
-                                 embed_small_fonts, coded_raster_fonts)
+                               embed_small_fonts, coded_raster_fonts, inline_fonts, preview_inline_fonts)
             in_overlay = True
             overlay_name = (f.token_name or "").strip() or resource_name
         elif f.sf_id == 0xD3A9DF:  # EMO: store the captured overlay by name
@@ -1678,7 +1828,7 @@ def extract_pages(
             if pgd_default:
                 current.width, current.height, current.units_per_inch = pgd_default
             state = _TextState(fonts, codepage, font_codepages, embedded_text_fonts,
-                                 embed_small_fonts, coded_raster_fonts)
+                               embed_small_fonts, coded_raster_fonts, inline_fonts, preview_inline_fonts)
         elif f.sf_id == 0xD3A9AF:  # EPG
             if current is not None:
                 _estimate_font_sizes(current, fonts)
@@ -1806,8 +1956,23 @@ def extract_pages(
             parsed = _parse_pgd(f.data)
             if current is not None:
                 current.width, current.height, current.units_per_inch = parsed
+                units = current.units_per_inch * 10
+                state.inline_page_units_verified = (
+                    f.data[:2] == bytes(2) and (_u16(f.data, 2), _u16(f.data, 4)) == (units, units)
+                )
             else:
                 pgd_default = parsed
+        elif f.sf_id in (0xD3A69B, 0xD3B19B) and state is not None:  # PTD
+            state.inline_text_geometry = (f.sf_id, f.data)
+        elif f.sf_id == 0xD3A89B and state is not None and state.inline_fonts:  # BPT
+            # The page-level SVI setting survives BPT. Other text state
+            # restarts at the default until the object's own controls apply.
+            state.i = state.b = state.inline_margin = state.orientation = 0
+            state.baseline_increment = round(current.units_per_inch / 6)
+            state.color = DEFAULT_COLOR
+            state.font_id = None
+            state.inline_position_verified = state.baseline_position_verified = False
+            state.inline_orientation_verified = True
         elif f.sf_id == 0xD3EE9B:  # PTX
             if current is None:
                 if implicit is None:
@@ -1980,9 +2145,14 @@ def _compose_page(page: Page, overlay: Page, ox: int, oy: int) -> None:
         return (value[0], sx(value[1]), sy(value[2])) if value else None
 
     for t in capacity(page.texts, overlay.texts):
+        outlines = t.outlines
+        if outlines is not None and src_upi != dst_upi:
+            x_scale, y_scale, placements = outlines
+            ratio = dst_upi / src_upi
+            outlines = (x_scale * ratio, y_scale * ratio, [(x * ratio, path) for x, path in placements])
         page.texts.append(
             replace(t, x=sx(t.x), y=sy(t.y), font_size=sz(t.font_size),
-                    space_width=sz(t.space_width) if t.space_width is not None else None)
+                    space_width=sz(t.space_width) if t.space_width is not None else None, outlines=outlines)
         )
     for t in capacity(page.text_layer, overlay.text_layer):
         page.text_layer.append(replace(t, x=sx(t.x), y=sy(t.y), font_size=sz(t.font_size)))

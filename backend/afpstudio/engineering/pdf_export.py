@@ -1,4 +1,4 @@
-"""Streaming, lossless raster PDF previews; never production AFP conversion.
+"""Streaming, lossless raster PDF previews and offline production proofs.
 
 Only one page raster is retained. PDF object offsets and page references are
 the only writer state that grows with the document. SVG validation is imported
@@ -21,6 +21,9 @@ import resvg_py
 
 from afpstudio.security.paths import PathError, publish_temporary, safe_output_path
 
+_FONT_ISSUES = frozenset({"TRUETYPE_FONT_NOT_VERIFIED", "GLYPH_NOT_RENDERED",
+                          "TEXT_NOT_FULLY_RENDERED", "FONT_OR_TEXT_APPROXIMATION"})
+
 
 def _text(value, limit=512):
     """Bound diagnostic text and remove control characters, never stringify objects."""
@@ -34,14 +37,31 @@ def _safe_details(details):
     result = {}
     if not isinstance(details, dict):
         return result
-    for key in ("page", "warning_count", "issue_count"):
+    for key in ("page", "warning_count", "issue_count", "font_page_count"):
         value = details.get(key)
         if type(value) is int and 0 <= value <= 2**53:
             result[key] = value
     if isinstance(details.get("issues"), list):
         result["issues"] = [_safe_issue(issue) for issue in details["issues"][:128]
                             if isinstance(issue, dict)]
+    if isinstance(details.get("font_page_ranges"), str):
+        result["font_page_ranges"] = _text(details["font_page_ranges"], 128 * 1024)
     return result
+
+
+def _page_ranges(pages):
+    ranges = []
+    first = last = pages[0]
+    for page in pages[1:]:
+        if page != last + 1:
+            ranges.append(str(first) if first == last else f"{first}–{last}")
+            first = page
+        last = page
+    ranges.append(str(first) if first == last else f"{first}–{last}")
+    value = ", ".join(ranges)
+    if len(value) > 120_000:
+        value = value[:120_000].rsplit(",", 1)[0] + ", …"
+    return value
 
 
 def _safe_issue(issue):
@@ -187,7 +207,15 @@ class _PdfWriter:
         self.pages.append(page_id)
         self.output.flush()
 
-    def finish(self, warning_count):
+    def add_blank(self, width_points, height_points):
+        page_id = len(self.offsets)
+        self.offsets.append(0)
+        w, h = _number(width_points), _number(height_points)
+        self._object(page_id, (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
+                               "/Resources << >> >>").encode("ascii"))
+        self.pages.append(page_id)
+
+    def finish(self, warning_count, *, proof=False, standalone=False):
         self._object(1, b"<< /Type /Catalog /Pages 2 0 R >>")
         self._begin(2)
         self.output.write(f"<< /Type /Pages /Count {len(self.pages)} /Kids [".encode("ascii"))
@@ -197,8 +225,16 @@ class _PdfWriter:
         # Fixed ASCII metadata only: source and customer text never enter PDF syntax.
         subject = (b"Preview only - not production validated; warnings accepted"
                    if warning_count else b"Preview only - not production validated")
-        self._object(3, b"<< /Title (AFP raster preview - not production validated) "
-                     b"/Producer (AFP Studio preview exporter) /Subject (" + subject + b") >>")
+        metadata = (b"<< /Title (AFP 300 DPI print proof) /Producer (AFP Studio) "
+                    b"/Subject (Use the matching JDF and job validation record) >>" if proof else
+                    b"<< /Title (AFP raster preview - not production validated) "
+                    b"/Producer (AFP Studio preview exporter) /Subject (" + subject + b") >>")
+        if standalone:
+            standalone_subject = (b"AFP logical pages in source order. Embedded glyphs lack Unicode mapping"
+                                  if warning_count else b"AFP logical pages in source order")
+            metadata = (b"<< /Title (AFP 300 DPI PDF) /Producer (AFP Studio) "
+                        b"/Subject (" + standalone_subject + b") >>")
+        self._object(3, metadata)
         xref = self.output.tell()
         self.output.write(f"xref\n0 {len(self.offsets)}\n0000000000 65535 f \n".encode("ascii"))
         for offset in self.offsets[1:]:
@@ -210,7 +246,9 @@ class _PdfWriter:
 
 
 def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
-               allow_incomplete=False, check_cancelled=None, progress=None, publisher=None):
+               allow_incomplete=False, check_cancelled=None, progress=None, publisher=None,
+               strict=False, blanks_after=(), max_bytes=None, standalone=False, render_page=None,
+               diagnostic_progress=None):
     """Atomically export all selected zero-based sorted pages as raster previews.
 
     ``progress(ratio)`` reports each flushed page. Cancellation/source exceptions
@@ -223,7 +261,12 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
         raise PdfExportError("Select an integer resolution from 72 to 300 dpi.", code="invalid_dpi")
     if type(overwrite) is not bool or type(allow_incomplete) is not bool:
         raise PdfExportError("PDF confirmation options must be booleans.", code="invalid_options")
+    if (type(strict) is not bool or strict and allow_incomplete
+            or type(standalone) is not bool or standalone and (not strict or blanks_after)
+            or max_bytes is not None and (type(max_bytes) is not int or not 1 <= max_bytes <= 2_000_000_000)):
+        raise PdfExportError("Invalid bounded PDF output options.", code="invalid_options")
     check = check_cancelled or (lambda: None)
+    render_page = document.page_svg if render_page is None else render_page
 
     def checkpoint():
         check()
@@ -243,6 +286,16 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
         selected = list(pages)
     if not selected:
         raise PdfExportError("No pages are available for export.", code="invalid_pages")
+    if not isinstance(blanks_after, (tuple, list)) or any(
+        type(page) is not int or page - 1 not in selected for page in blanks_after
+    ):
+        raise PdfExportError("Invalid blank layout for this PDF.", code="invalid_pages")
+    blanks_after = frozenset(blanks_after)
+
+    def check_size(size, page=None):
+        if max_bytes is not None and size > max_bytes:
+            raise PdfExportError("PDF exceeds the configured file size limit.", code="production_size_limit",
+                                 details={"page": page})
 
     # Apply the final suffix BEFORE source/alias and overwrite checks.
     try:
@@ -270,6 +323,8 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
     warnings = []
     warning_count = 0
     warning_pages = []
+    font_pages = []
+    first_font_issues = []
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".afp-pdf-", suffix=".part", dir=target.parent)
@@ -280,7 +335,7 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
                 checkpoint()
                 width, height, width_points, height_points = _geometry(document, page, dpi)
                 try:
-                    svg = document.page_svg(page)
+                    svg = render_page(page)
                 except Exception as exc:
                     checkpoint()
                     raise PdfExportError("Page renderer failed.", code="render_failed", details={"page": page + 1}) from exc
@@ -300,6 +355,23 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
                 if any(issue["code"] == "IMAGE_NOT_RENDERED" for issue in issues):
                     raise PdfExportError("A source image could not be decoded or placed.", code="image_decode_failed",
                                          details={"page": page + 1, "issues": issues})
+                blocking = [issue for issue in issues if not (
+                    standalone and issue["code"] == "EMBEDDED_GLYPH_TEXT_MAPPING_UNAVAILABLE"
+                    and issue.get("category") == "text_mapping" and issue["impact"] == "approximation"
+                )]
+                if strict and blocking:
+                    if not standalone or any(issue["code"] not in _FONT_ISSUES for issue in blocking):
+                        raise PdfExportError("Page has unapproved rendering diagnostics.", code="production_render_issue",
+                                             details={"page": page + 1, "issues": blocking})
+                    if not font_pages:
+                        first_font_issues = blocking
+                    font_pages.append(page + 1)
+                if font_pages:
+                    # The PDF cannot be delivered. Validate the remaining pages
+                    # without spending time rasterizing a discarded output.
+                    if notify := diagnostic_progress or progress:
+                        notify(done / len(selected))
+                    continue
                 if any(issue["impact"] == "omission" for issue in issues) and not allow_incomplete:
                     raise PdfNeedsApproval(page + 1, issues)
                 if issues:
@@ -330,10 +402,20 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
                 except Exception as exc:
                     raise PdfExportError("Page raster rendering, decoding or writing failed.", code="raster_failed",
                                          details={"page": page + 1}) from exc
+                if page + 1 in blanks_after:
+                    writer.add_blank(width_points, height_points)
+                check_size(output.tell(), page + 1)
                 checkpoint()
                 if progress:
                     progress(done / len(selected))
-            writer.finish(warning_count)
+            if font_pages:
+                raise PdfExportError(
+                    "Pages have unapproved rendering diagnostics.", code="production_render_issue",
+                    details={"page": font_pages[0], "issues": first_font_issues, "font_page_count": len(font_pages),
+                             "font_page_ranges": _page_ranges(font_pages)},
+                )
+            writer.finish(warning_count, proof=strict, standalone=standalone)
+            check_size(output.tell())
             output.flush()
             os.fsync(output.fileno())
         checkpoint()
@@ -347,7 +429,7 @@ def export_pdf(document, target, pages=None, *, dpi=150, overwrite=False,
         (publisher or (lambda destination, action: action()))(target, commit)
         return {"path": str(target), "format": "pdf", "pages": [p + 1 for p in selected],
                 "bytes": size, "dpi": dpi, "fidelity": "preview_not_production_validated",
-                "page_count": len(selected), "elapsed_seconds": perf_counter() - started,
+                "page_count": len(selected) + len(blanks_after), "elapsed_seconds": perf_counter() - started,
                 "status": "completed_with_warnings" if warning_count else "completed",
                 "warnings": warnings, "warning_count": warning_count, "warning_pages": warning_pages}
     except FileExistsError as exc:

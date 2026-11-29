@@ -161,6 +161,9 @@ with the vendored source.
   package metadata including these files. See [upstream](https://github.com/baseplate-admin/resvg-py).
 * Pillow 13.0.0 uses MIT-CMU and ships notices for bundled libraries in its
   wheel licence file. defusedxml 0.7.1 is PSF-2.0. Both are used locally.
+* fontTools 4.68.0 uses the MIT licence and is used locally to read static
+  TrueType outlines already embedded in the source AFP. The desktop spec retains
+  the wheel's distribution metadata, including its licence notices.
 * PyInstaller's bootloader exception and pywebview's BSD-3-Clause terms
   apply separately; package metadata and readAFP's MIT notice are retained.
 * No Alpheus, iText, Java, Go, afplib, afpbox, xafp or AFPDF binary is part of

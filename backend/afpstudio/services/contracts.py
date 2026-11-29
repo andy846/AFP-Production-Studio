@@ -92,3 +92,4 @@ class RenderArtifact:
     issues: tuple[dict, ...]
     preview_status: str
     fidelity: str = "preview_not_production_validated"
+    page_size_mm: tuple[float, float] | None = None

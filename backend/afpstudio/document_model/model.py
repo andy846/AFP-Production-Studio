@@ -26,13 +26,13 @@ from afpstudio.preflight.media import (
     MediumMapDefinition,
     MediaAnalysis,
     analyse_media,
-    load_form_definitions,
+    analyse_external_form,
 )
 from afpstudio.printer_profiles.schema import PrinterProfile
 from afpstudio.parser_adapters.contract import compare_with_local
 from afpstudio.viewer.cache import PageCache
 from afpstudio.viewer.index import DocumentIndex, build_index
-from afpstudio.viewer.renderer import PageRenderer
+from afpstudio.viewer.renderer import PageRenderer, PageResourceCache
 from afpstudio.viewer.resources import preflight_resources
 from afpstudio.security.paths import PathError, safe_output_path
 
@@ -145,6 +145,7 @@ class DocumentSession:
     resource_inventory: list[dict] = field(default_factory=list)
     preflight_snapshot: str = ""
     mailpiece_rule: dict | None = None
+    external_media: dict[Path, MediaAnalysis] = field(default_factory=dict)
 
     def check_sources(self) -> None:
         for path, expected in self.source_signatures.items():
@@ -161,17 +162,18 @@ class DocumentSession:
         """Pages that carry an explicit Begin Page / End Page bracket."""
         return self.index.page_count
 
-    def page_svg(self, page: int, cache: PageCache | None = None) -> str:
+    def page_svg(self, page: int, cache: PageCache | None = None, *, resources: PageResourceCache | None = None) -> str:
         """Render one page, using the cache when there is one."""
         self.check_sources()
+        variant = "native-preview" if resources is not None and resources.preview_inline_fonts else ""
         if cache is not None:
-            cached = cache.get(self.document_id, page)
+            cached = cache.get(self.document_id, page, variant=variant)
             if cached is not None:
                 return cached
-        svg = self.renderer.render(page)
+        svg = self.renderer.render(page, resources=resources) if resources is not None else self.renderer.render(page)
         self.check_sources()
         if cache is not None:
-            cache.put(self.document_id, page, svg)
+            cache.put(self.document_id, page, svg, variant=variant)
         return svg
 
     def fields(self, page: int | None = None, limit: int = 5000, offset: int = 0) -> list[FieldRow]:
@@ -356,9 +358,13 @@ class DocumentStore:
         check()
 
         external: dict[str, MediumMapDefinition] = {}
+        external_media: dict[Path, MediaAnalysis] = {}
         for form_def in form_defs or ():
             check()
-            definitions = load_form_definitions(Path(form_def))
+            form_path = Path(form_def)
+            form_analysis = analyse_external_form(form_path)
+            external_media[form_path] = form_analysis
+            definitions = form_analysis.medium_maps
             if external.keys() & definitions.keys():
                 raise ValueError("External form definitions contain duplicate medium map names.")
             external.update(definitions)
@@ -389,6 +395,7 @@ class DocumentStore:
             analysis,
             profile=profile,
             external_definitions=external,
+            external_media=external_media,
             missing_resources=resources,
             parser_disagreements=disagreements,
             parser_failures=parser_failures,
@@ -412,6 +419,7 @@ class DocumentStore:
             analysis=analysis,
             preflight=preflight,
             external_definitions=external,
+            external_media=external_media,
             missing_resources=[item for item in resources if item.get("code", "MISSING_RESOURCE") == "MISSING_RESOURCE"],
             parser_disagreements=disagreements,
             parser_failures=parser_failures,

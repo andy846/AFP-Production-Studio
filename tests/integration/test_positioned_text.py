@@ -2,9 +2,41 @@ from afpstudio.document_model.model import DocumentStore
 from afpstudio.testing import synthetic
 
 
+def test_native_text_search_resumes_after_eleven_pages_of_shared_replay(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from afpstudio.services.contracts import SourceSnapshot
+    from afpstudio.services.documents import DocumentService
+    from afpstudio.viewer.renderer import TextSearchReplay
+
+    path = tmp_path / "long-search.afp"
+    page = synthetic.bpg() + synthetic.pgd(210, 297) + synthetic.epg()
+    final = synthetic.bpg() + synthetic.pgd(210, 297) + synthetic.ptx_text([("Beyond initial range", 480)]) + synthetic.epg()
+    raw = synthetic.bdt() + page * 19 + final + synthetic.edt()
+    path.write_bytes(raw)
+    service = DocumentService()
+    handle = service.open_source(SourceSnapshot(path, sha256(raw).hexdigest()))
+    original = TextSearchReplay.__init__
+
+    def limit_to_eleven(self, *args):
+        original(self, *args)
+        self.fields_left = 11 * (len(self.shared) + len(self.index.fields_for_page(0)))
+
+    monkeypatch.setattr(TextSearchReplay, "__init__", limit_to_eleven)
+    first = service.search(handle, "Beyond initial range", cursor=0)
+    assert first["work_limited"] and first["scanned_pages"] == 11
+    assert first["through_page"] == 11 and first["next_cursor"] is not None
+    assert not first["items"]
+    second = service.search(handle, "Beyond initial range", cursor=first["next_cursor"])
+    assert (second["first_page"], second["through_page"]) == (12, 20)
+    assert [item["page"] for item in second["items"]] == [20]
+    assert second["next_cursor"] is None and second["complete"]
+
+
 def test_document_preview_search_returns_decoded_matches_and_original_offsets(app_client, tmp_path, monkeypatch):
     import time
     from threading import Event
+
     from afpstudio.viewer.renderer import PageRenderer, TextSearchReplay
 
     path = tmp_path / "search.afp"

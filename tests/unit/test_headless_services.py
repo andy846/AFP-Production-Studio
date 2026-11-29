@@ -251,7 +251,10 @@ def test_active_svg_is_rejected_before_native_rasterization(tmp_path, monkeypatc
     source = snapshot(tmp_path / "job.afp", sf.simplex_document(1))
     service = DocumentService()
     handle = service.open_source(source)
-    monkeypatch.setattr(PageRenderer, "render", lambda *a: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+    def unsafe_svg(self, page, *, resources=None):
+        return '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+
+    monkeypatch.setattr(PageRenderer, "render", unsafe_svg)
 
     def forbidden(**kwargs):
         raise AssertionError("Unsafe SVG reached native rendering")

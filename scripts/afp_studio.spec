@@ -44,7 +44,7 @@ datas = [
 ]
 
 for package in ("Flask", "Werkzeug", "Jinja2", "MarkupSafe", "itsdangerous", "click", "blinker",
-                "segno", "openpyxl", "et-xmlfile", "Pillow", "resvg-py", "defusedxml", "pywebview"):
+                "segno", "openpyxl", "et-xmlfile", "Pillow", "resvg-py", "defusedxml", "fonttools", "pywebview"):
     datas += copy_metadata(package, recursive=True)
 
 hiddenimports = [
@@ -61,6 +61,14 @@ hiddenimports = [
     "readafp.parser",
     "segno",
     "openpyxl",
+    "fontTools.ttLib.tables._c_m_a_p",
+    "fontTools.ttLib.tables._g_l_y_f",
+    "fontTools.ttLib.tables._h_e_a_d",
+    "fontTools.ttLib.tables._h_h_e_a",
+    "fontTools.ttLib.tables._h_m_t_x",
+    "fontTools.ttLib.tables._l_o_c_a",
+    "fontTools.ttLib.tables._m_a_x_p",
+    "fontTools.ttLib.tables._p_o_s_t",
 ]
 
 a = Analysis(

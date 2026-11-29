@@ -204,9 +204,9 @@ def _vector_graphic_markup(vg: VectorGraphic) -> str:
 def page_to_svg(page: Page) -> str:
     """Build an SVG document string for one page."""
     issues = [dict(issue) for issue in page.render_issues]
-    if page.coded_text_incomplete:
-        issues.append({"code": "GLYPH_OR_TEXT_MAPPING_INCOMPLETE", "offset": None,
-                       "message": "Some glyphs have no reliable text mapping or are unavailable. Check the source fonts."})
+    if page.coded_text_incomplete and not any(issue["code"] == "GLYPH_NOT_RENDERED" for issue in issues):
+        issues.append({"code": "EMBEDDED_GLYPH_TEXT_MAPPING_UNAVAILABLE", "offset": None,
+                       "message": "Embedded glyphs are visible, but their Unicode text mapping is unavailable."})
     if page.truncated:
         issues.append({"code": "RENDER_LIMIT", "offset": None, "message": "Some page content exceeds the preview limits."})
     if any(note.cat in ("font", "glyph", "codepage") for run in page.texts for note in run.notes):
@@ -221,9 +221,9 @@ def page_to_svg(page: Page) -> str:
             category = "external_resource"
         elif "MALFORMED" in code or code in ("UNCLOSED_OBJECT", "UNCLOSED_RESOURCE", "IMAGE_DATA_PARTIAL"):
             category = "invalid_data"
-        elif "APPROXIMATION" in code:
+        elif "APPROXIMATION" in code or code == "TRUETYPE_FONT_NOT_VERIFIED":
             category = "approximation"
-        elif code == "GLYPH_OR_TEXT_MAPPING_INCOMPLETE":
+        elif code == "EMBEDDED_GLYPH_TEXT_MAPPING_UNAVAILABLE":
             category = "text_mapping"
         else:
             category = "unsupported"
@@ -243,6 +243,16 @@ def page_to_svg(page: Page) -> str:
     if any(img.bands for img in page.images):
         parts.append(_INK_FILTERS)
     parts.append(_glyph_ink_filters(page))
+    glyph_ids = {}
+    for run in page.texts:
+        if run.outlines is not None:
+            for _, path in run.outlines[2]:
+                if path not in glyph_ids:
+                    glyph_ids[path] = f"tt-glyph-{len(glyph_ids)}"
+    if glyph_ids:
+        parts.append("<defs>" + "".join(
+            f'<path id="{name}" d={quoteattr(path)}/>' for path, name in glyph_ids.items()
+        ) + "</defs>")
     for rule in page.rules:
         # Rules extend from the current position in the +I/+B direction
         # (negative length or width extends the other way).
@@ -266,6 +276,15 @@ def page_to_svg(page: Page) -> str:
     for vg in page.graphics:
         parts.append(_vector_graphic_markup(vg))
     for i, run in enumerate(page.texts):
+        if run.outlines is not None:
+            sx, sy, placements = run.outlines
+            rotate = f" rotate({run.orientation})" if run.orientation else ""
+            parts.append(f'<g transform="translate({run.x} {run.y}){rotate}" fill={quoteattr(run.color)}>')
+            for offset, path in placements:
+                parts.append(f'<use href="#{glyph_ids[path]}" '
+                             f'transform="translate({offset:.8g} 0) scale({sx:.8g} {-sy:.8g})"/>')
+            parts.append("</g>")
+            continue
         weight = ' font-weight="bold"' if run.font_weight == "bold" else ""
         family = (
             f" font-family={quoteattr(run.font_family)}"

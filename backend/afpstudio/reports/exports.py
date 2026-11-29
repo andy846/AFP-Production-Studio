@@ -106,7 +106,9 @@ def _statistics_rows(stats: ProductionStatistics) -> list[list[Any]]:
     return rows
 
 
-def _page_rows(stats: ProductionStatistics, pages: Sequence[Any]) -> list[list[Any]]:
+def _page_rows(
+    stats: ProductionStatistics, pages: Sequence[Any], *, evidence_limit: int | None = None,
+) -> list[list[Any]]:
     rows: list[list[Any]] = [
         [
             "Page",
@@ -125,9 +127,15 @@ def _page_rows(stats: ProductionStatistics, pages: Sequence[Any]) -> list[list[A
             "Resolved tray",
             "Resolution source",
             "Status",
+            "CALL TRAY status",
+            "CALL TRAY selectors",
+            "CALL TRAY evidence",
         ]
     ]
     for page in pages:
+        evidence = page.requested.call_tray_evidence
+        if evidence_limit is not None and len(evidence) > evidence_limit:
+            evidence = evidence[:evidence_limit - 1] + "\u2026"
         rows.append(
             [
                 page.page_number,
@@ -154,6 +162,9 @@ def _page_rows(stats: ProductionStatistics, pages: Sequence[Any]) -> list[list[A
                 page.resolved.tray or "",
                 page.resolved.source,
                 page.status,
+                page.requested.call_tray_status,
+                ", ".join(map(str, page.requested.call_tray_selectors)),
+                evidence,
             ]
         )
     return rows
@@ -270,7 +281,7 @@ def export_excel(
 
     if pages:
         page_sheet = workbook.create_sheet("Pages")
-        for row in _page_rows(stats, pages):
+        for row in _page_rows(stats, pages, evidence_limit=32_767):
             page_sheet.append([guard_cell(cell) for cell in row])
         page_sheet.freeze_panes = "A2"
 

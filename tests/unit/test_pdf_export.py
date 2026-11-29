@@ -57,6 +57,58 @@ def no_parts(tmp_path):
     assert not list(tmp_path.glob("*.part"))
 
 
+def test_pdf_only_reports_all_font_pages_and_leaves_no_output(engine, tmp_path):
+    issue = {"code": "TRUETYPE_FONT_NOT_VERIFIED", "category": "approximation", "impact": "approximation"}
+    doc = Document(tmp_path, count=7, content=lambda page: svg("#000000", [issue] if page in {1, 2, 5} else []))
+    checked = []
+    with pytest.raises(engine.PdfExportError) as result:
+        engine.export_pdf(doc, tmp_path / "out.pdf", strict=True, standalone=True, diagnostic_progress=checked.append)
+    assert result.value.code == "production_render_issue"
+    assert result.value.details["font_page_ranges"] == "2–3, 6"
+    assert result.value.details["font_page_count"] == 3
+    assert doc.rendered == list(range(7))
+    assert checked[-1] == 1
+    assert not (tmp_path / "out.pdf").exists()
+    no_parts(tmp_path)
+
+
+def test_pdf_only_font_scan_still_aborts_on_fatal_page(engine, tmp_path):
+    issue = {"code": "TRUETYPE_FONT_NOT_VERIFIED", "category": "approximation", "impact": "approximation"}
+    doc = Document(tmp_path, count=4, content=lambda page: "<broken" if page == 2 else svg("#000000", [issue]))
+    with pytest.raises(engine.PdfExportError) as result:
+        engine.export_pdf(doc, tmp_path / "out.pdf", strict=True, standalone=True)
+    assert result.value.code == "invalid_svg"
+    assert doc.rendered == [0, 1, 2]
+    assert not (tmp_path / "out.pdf").exists()
+    no_parts(tmp_path)
+
+
+def test_standalone_pdf_allows_only_embedded_glyphs_with_missing_text_mapping(engine, tmp_path):
+    from xml.etree.ElementTree import fromstring
+
+    from readafp.ptoca import Page
+    from readafp.render import page_to_svg
+
+    page = Page(width=240, height=120, coded_text_incomplete=True)
+    root = fromstring(page_to_svg(page))
+    issue, = json.loads(root.attrib["data-render-issues"])
+    assert issue["code"] == "EMBEDDED_GLYPH_TEXT_MAPPING_UNAVAILABLE"
+    doc = Document(tmp_path, content=lambda _: svg("#ff0000", [issue]))
+    result = engine.export_pdf(doc, tmp_path / "standalone.pdf", strict=True, standalone=True)
+    assert result["warning_pages"] == [1]
+    assert len(PdfReader(result["path"]).pages) == 1
+    with pytest.raises(engine.PdfExportError, match="rendering diagnostics"):
+        engine.export_pdf(doc, tmp_path / "proof.pdf", strict=True)
+
+    for code in ("GLYPH_NOT_RENDERED", "TEXT_NOT_FULLY_RENDERED"):
+        page.render_issues[:] = [{"code": code, "offset": 0, "message": "Missing content."}]
+        doc.content = lambda _: page_to_svg(page)
+        with pytest.raises(engine.PdfExportError, match="rendering diagnostics"):
+            engine.export_pdf(doc, tmp_path / "missing.pdf", strict=True, standalone=True)
+        assert not (tmp_path / "missing.pdf").exists()
+        no_parts(tmp_path)
+
+
 def test_many_pages_lossless_rgb_exact_media_boxes_and_metadata(engine, tmp_path):
     doc = Document(tmp_path, 25, lambda p: svg("#ff0000" if p % 2 else None))
     doc.analysis.page_descriptors[1] = SimpleNamespace(width_mm=12.7, height_mm=25.4)

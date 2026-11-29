@@ -10,6 +10,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 
 from afpstudio.document_model.model import (
     DocumentStore,
@@ -18,6 +19,7 @@ from afpstudio.document_model.model import (
     field_rows,
     source_signature,
 )
+from afpstudio.engineering.inline_fonts import InlineFontLimitError, InlineFonts
 from afpstudio.preflight.engine import _digest, run_preflight
 from afpstudio.reports.exports import export_csv, export_excel
 from afpstudio.reports.statistics import build_statistics
@@ -31,6 +33,7 @@ from afpstudio.services.contracts import (
     SourceSnapshot,
 )
 from afpstudio.services.preflight import preflight_snapshot
+from afpstudio.viewer.renderer import PageResourceCache
 from afpstudio.viewer.resources import preflight_resources
 
 
@@ -58,6 +61,10 @@ class _Opened:
     statistics: object = None
     settings_fingerprint: str = ""
     reservation: object = None
+    quick_index: object = None
+    preview_resources: PageResourceCache | None = None
+    sheet_layout: tuple | None = None
+    quick_index_lock: object = field(default_factory=Lock)
 
 
 class DocumentService:
@@ -183,18 +190,28 @@ class DocumentService:
 
         document = state.document
         width, height, _, _ = _geometry(document, page_index0, request.dpi)
-        svg = document.page_svg(page_index0, self.store.cache)
+        if state.preview_resources is None:
+            try:
+                fonts = InlineFonts(document.path, document.index, context.check_cancelled)
+            except InlineFontLimitError:
+                fonts = None
+            resources = PageResourceCache(document.path, document.index, inline_fonts=fonts,
+                                          preview_inline_fonts=True)
+            context.check_cancelled()
+            document.check_sources()
+            state.preview_resources = resources
+        svg = document.page_svg(page_index0, self.store.cache, resources=state.preview_resources)
         root = validate_svg(svg)
         issues = tuple(_diagnostics(root))
         context.check_cancelled()
-        # Specify the viewport, retaining the renderer's original viewBox and
-        # aspect ratio. resvg width/height fitting can otherwise round one side
-        # by a pixel instead of honoring both requested dimensions.
+        # Map the original viewBox to the same rounded physical raster as PDF
+        # export. Implicit aspect-ratio fitting can shift marks by a pixel.
         from xml.etree.ElementTree import tostring
         if "viewBox" not in root.attrib:
             raise ValueError("Preview SVG lacks an explicit source viewBox.")
         root.set("width", str(width))
         root.set("height", str(height))
+        root.set("preserveAspectRatio", "none")
         png = resvg_py.svg_to_bytes(svg_string=tostring(root, encoding="unicode"),
                                    background="#ffffff", log_information=False)
         with Image.open(io.BytesIO(png)) as image:
@@ -208,7 +225,9 @@ class DocumentService:
             status = "not_verified"
         if issues and any(issue.get("impact") == "omission" for issue in issues):
             status = "incomplete"
-        return RenderArtifact(png, width, height, page_index0, issues, status)
+        descriptor = document.analysis.page_descriptors[page_index0]
+        return RenderArtifact(png, width, height, page_index0, issues, status,
+                              page_size_mm=(descriptor.width_mm, descriptor.height_mm))
 
     @staticmethod
     def _bounded(value, depth=0):
@@ -229,10 +248,13 @@ class DocumentService:
     @classmethod
     def _page_summary(cls, page):
         # Do not call PageMedia.as_dict(): it serializes all nested findings.
+        requested = cls._bounded(page.requested.as_dict())
+        requested["call_tray_selectors"] = list(page.requested.call_tray_selectors)
+        requested["call_tray_evidence"] = cls._call_tray_evidence(page.requested.call_tray_evidence)
         return {"page_number": page.page_number, "page_index": page.page_index,
                 "document_id": cls._bounded(page.document_id), "offset": page.offset,
                 "medium_map": cls._bounded(page.medium_map), "status": page.status,
-                "requested": cls._bounded(page.requested.as_dict()),
+                "requested": requested,
                 "resolved": cls._bounded(page.resolved.as_dict()),
                 "finding_count": len(page.findings),
                 "findings_scope": "separate_paginated_collection"}
@@ -262,6 +284,39 @@ class DocumentService:
                 "page_total": len(report.pages), "finding_total": len(report.findings),
                 "finding_counts": dict(Counter(item.status for item in report.findings))}
 
+    @staticmethod
+    def _call_tray_evidence(value):
+        # Keep up to 100 page proofs within the host's ASCII JSONL frame budget.
+        budget = 4096
+        if len(value) <= budget and len(json.dumps(value, ensure_ascii=True)) <= budget:
+            return value
+
+        suffix = "\u2026"
+        low, high = 0, min(len(value), budget)
+        while low < high:
+            midpoint = (low + high + 1) // 2
+            candidate = value[:midpoint] + suffix
+            if len(json.dumps(candidate, ensure_ascii=True)) <= budget:
+                low = midpoint
+            else:
+                high = midpoint - 1
+        return value[:low] + suffix
+
+    def call_tray_definitions(self, handle, cursor=0, limit=100):
+        # Raw selector declarations are independent of effective page coverage.
+        self._page(cursor, limit)
+        state = self._state(handle)
+        definitions = () if handle.diagnostic_only else state.document.preflight.call_tray_definitions
+        items = [{
+            "medium_map": item["medium_map"],
+            "selectors": list(item["selectors"]),
+            "evidence": self._call_tray_evidence(item["evidence"]),
+        } for item in definitions[cursor:cursor + limit]]
+        state.document.check_sources()
+        next_cursor = cursor + len(items)
+        return {"items": items, "total": len(definitions),
+                "next_cursor": next_cursor if next_cursor < len(definitions) else None}
+
     def set_profile(self, handle, profile, context=None):
         context = context or ServiceContext()
         context.check_cancelled()
@@ -273,7 +328,8 @@ class DocumentService:
                                          inventory=profile.resource_inventory if profile else ())
         report = run_preflight(
             document.path, document.index, document.analysis, profile=profile,
-            external_definitions=document.external_definitions, missing_resources=resources,
+            external_definitions=document.external_definitions,
+            external_media=document.external_media, missing_resources=resources,
             parser_disagreements=document.parser_disagreements, parser_failures=document.parser_failures,
             incomplete=not document.parse_complete, parser=document.parser,
             check_cancelled=context.check_cancelled, expected_source_digest=handle.source_sha256,
@@ -288,6 +344,7 @@ class DocumentService:
         state.options = replace(state.options, profile=profile)
         state.settings_fingerprint = self._settings_fingerprint(state.options)
         state.statistics = None
+        state.sheet_layout = None
         return self.preflight(handle)
 
     def _statistics(self, state):
@@ -323,15 +380,203 @@ class DocumentService:
                                "mailpieces": "mailpieces", "dispatched": "mailpieces"}
         return statistics
 
-    def search(self, handle, query, codepage=None, context=None):
-        from afpstudio.services.search import search_preview
+    def _quick_index(self, state, context):
+        if state.handle.diagnostic_only:
+            raise ValueError("AFP quick indexing needs explicit page brackets.")
+        if state.quick_index is None:
+            while not state.quick_index_lock.acquire(timeout=.05):
+                context.check_cancelled()
+            try:
+                if state.quick_index is None:
+                    from afpstudio.services.quick_index import QuickIndex
+
+                    context.check_cancelled()
+                    context.progress(0.0, "Indexing page groups and tags")
+                    index = QuickIndex(state.document, state.options.codepage, context)
+                    context.progress(1.0, "AFP quick index ready")
+                    context.check_cancelled()
+                    self._state(state.handle)
+                    state.quick_index = index
+            finally:
+                state.quick_index_lock.release()
+        return state.quick_index
+
+    def batch_summary(self, handle, *, context=None):
+        from afpstudio.services.batch_summary import summarize
+
+        context = context or ServiceContext()
+        state = self._state(handle)
+        result = summarize(state.document, state.options.codepage, handle.diagnostic_only, context)
+        context.check_cancelled()
+        self._state(handle)
+        return result
+
+    def production_pdf_plan(self, handle, context):
+        from afpstudio.engineering.pdf_export import PdfExportError
+        from afpstudio.services.production_pdf import plan_pdf
+
+        state = self._state(handle)
+        if handle.diagnostic_only:
+            raise PdfExportError("Explicit AFP pages are required.", code="production_layout")
+        index = self._quick_index(state, context)
+        if not index.verifies_single_document(handle.page_count):
+            raise PdfExportError("One complete and verified AFP document is required.", code="production_layout")
+        context.progress(0.0, "Checking AFP page layout and media")
+        result = plan_pdf(state.document, index.page_group, context)
+        self._state(handle)
+        return result
+
+    def production_pdf_render(self, handle, target, plan, max_bytes, context):
+        from afpstudio.engineering.pdf_export import PdfExportError
+        from afpstudio.services.production_pdf import render_pdf
+
+        state = self._state(handle)
+        if handle.diagnostic_only or state.document.index.page_count != state.document.page_count:
+            raise PdfExportError("Complete, explicitly bracketed AFP pages are required.", code="production_layout")
+        result = render_pdf(state.document, target, plan, max_bytes, context)
+        self._state(handle)
+        return result
+
+    def sheet_preview(self, handle, page, *, context=None):
+        if handle.diagnostic_only:
+            return {"eligible": False, "reason": "Sheet Preview needs explicit AFP pages."}
+        if type(page) is not int or not 1 <= page <= handle.page_count:
+            raise ValueError("Select a source page within the document.")
+        from afpstudio.services.sheet_preview import layout_for
+
+        context = context or ServiceContext()
+        state = self._state(handle)
+        if state.sheet_layout is None:
+            index = self._quick_index(state, context)
+            if not index.verifies_single_document(handle.page_count):
+                result = None, "Sheet Preview needs one complete, verified document scope."
+            else:
+                result = layout_for(state.document, context)
+            context.check_cancelled()
+            self._state(handle)
+            state.sheet_layout = result
+        mode, reason = state.sheet_layout
+        if reason:
+            return {"eligible": False, "reason": reason, "page": page}
+        front = page if mode == "simplex" or page % 2 else page - 1
+        back = front + 1 if mode != "simplex" and front < handle.page_count else None
+        pages = state.document.preflight.pages
+        return {"eligible": True, "page": page, "mode": mode, "front": front, "back": back,
+                "sheet": front if mode == "simplex" else (front + 1) // 2,
+                "front_media": self._page_summary(pages[front - 1]),
+                "back_media": self._page_summary(pages[back - 1]) if back is not None else None}
+
+    def resource_details(self, handle, *, page=None, cursor=0, context=None):
+        self._page(cursor, 100)
+        if page is not None and (type(page) is not int or not 1 <= page <= handle.page_count):
+            raise ValueError("Select a source page within the document.")
+        context = context or ServiceContext()
+        state = self._state(handle)
+        if handle.diagnostic_only:
+            raise ValueError("Resource details require explicit AFP pages.")
+        report = state.document.preflight
+        evidence = {
+            "MISSING_RESOURCE": "external_unverified",
+            "RESOURCE_SCOPE_UNVERIFIED": "definition_present_scope_unverified",
+            "EXTERNAL_RESOURCE_ATTESTED": "inventory_attested_available",
+        }
+        rows = []
+        count = 0
+        partial = not report.parse_complete
+        for position, finding in enumerate(report.findings):
+            if position % 256 == 0:
+                context.check_cancelled()
+            detail = finding.detail
+            kind = detail.get("kind")
+            if finding.code not in evidence and kind != "coverage":
+                continue
+            partial |= kind == "coverage"
+            if page is not None and finding.page not in (None, page):
+                continue
+            if cursor <= count < cursor + 100:
+                rows.append({**self._finding_summary(finding), "kind": self._bounded(kind),
+                             "name": self._bounded(detail.get("name")),
+                             "basis": self._bounded(detail.get("edge_basis")),
+                             "definition_offsets": self._bounded(detail.get("definition_offsets", [])),
+                             "evidence": evidence.get(finding.code, "partial_coverage")})
+            count += 1
+        context.check_cancelled()
+        self._state(handle)
+        end = cursor + len(rows)
+        return {"items": rows, "total": count, "cursor": cursor, "page": page,
+                "complete": not partial, "next_cursor": end if end < count else None}
+
+    def search_index(self, handle, query="", *, kind="all", codec=None, cursor=0,
+                     tag_name="", tag_value="", context=None):
+        if not all(isinstance(value, str) and len(value) <= 256 for value in (query, tag_name, tag_value)):
+            raise ValueError("Enter search fields of at most 256 characters.")
+        if kind not in ("all", "groups", "tags"):
+            raise ValueError("Select all, groups or tags.")
+        if codec not in (None, "cp037", "cp500"):
+            raise ValueError("Select a supported fallback code page.")
+        self._page(cursor, 100)
+        context = context or ServiceContext()
+        context.check_cancelled()
+        state = self._state(handle)
+        index = self._quick_index(state, context)
+        result = index.search(query, kind, codec or state.options.codepage, cursor, context,
+                              tag_name=tag_name, tag_value=tag_value)
+        context.check_cancelled()
+        self._state(handle)
+        return result
+
+    def navigate_index(self, handle, *, parent=None, cursor=0, page=None, context=None):
+        self._page(cursor, 100)
+        if parent is not None and (type(parent) is not int or parent < 0):
+            raise ValueError("Select a valid source byte offset.")
+        if page is not None and (type(page) is not int or not 1 <= page <= handle.page_count):
+            raise ValueError("Select a source page within the document.")
+        context = context or ServiceContext()
+        state = self._state(handle)
+        result = self._quick_index(state, context).navigate(parent, cursor, page, context)
+        context.check_cancelled()
+        self._state(handle)
+        return result
+
+    def index_page_group(self, handle, page, *, context=None):
+        if type(page) is not int or not 1 <= page <= handle.page_count:
+            raise ValueError("Select a source page within the document.")
+        context = context or ServiceContext()
+        state = self._state(handle)
+        result = self._quick_index(state, context).page_group(page)
+        context.check_cancelled()
+        self._state(handle)
+        return result
+
+    def index_tag_details(self, handle, offset, *, cursor=0, context=None):
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Select a nonnegative source byte offset.")
+        self._page(cursor, 100)
+        context = context or ServiceContext()
+        context.check_cancelled()
+        state = self._state(handle)
+        result = self._quick_index(state, context).tag_details(offset, cursor)
+        context.check_cancelled()
+        self._state(handle)
+        return result
+
+    def search(self, handle, query, codepage=None, context=None, *, include_groups=False, cursor=None, limit=None):
+        from afpstudio.services.search import RESULT_LIMIT, search_preview
         context = context or ServiceContext()
         context.check_cancelled()
         state = self._state(handle)
         if handle.diagnostic_only:
             raise ValueError("Preview text search needs explicit page brackets.")
-        return search_preview(state.document, query, codepage or state.options.codepage, context,
-                              is_current=lambda: handle.document_id in self._opened)
+        result = search_preview(state.document, query, codepage or state.options.codepage, context, cursor=cursor,
+                                limit=RESULT_LIMIT if limit is None else limit,
+                                is_current=lambda: handle.document_id in self._opened)
+        if include_groups and result["items"]:
+            index = self._quick_index(state, context)
+            for item in result["items"]:
+                item.update(index.page_group(item["page"]))
+            context.check_cancelled()
+            self._state(handle)
+        return result
 
     def export_report(self, handle, target, fmt, *, overwrite=False, context=None):
         context = context or ServiceContext()

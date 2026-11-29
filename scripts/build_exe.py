@@ -37,6 +37,7 @@ RUNTIME_PACKAGES = [
     "resvg-py==0.5.0",
     "Pillow==13.0.0",
     "defusedxml==0.7.1",
+    "fonttools==4.68.0",
     "pywebview==6.2.1",
     "pyinstaller==6.12.0",
 ]
