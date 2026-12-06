@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from readafp import cff, type1
+from readafp.cidfont import CidFont
 from readafp.ioca import pack_png
 from readafp.parser import StructuredField
 
@@ -106,6 +107,7 @@ class Font:
     point_size: float = 0.0  # nominal font size (points), from FND
     fixed_metrics_dpi: int = 0
     space_increment: Optional[int] = None  # fixed metrics, in pels
+    cid_face: Optional[CidFont] = None
 
     @property
     def is_raster(self) -> bool:
@@ -481,7 +483,8 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
     fonts: List[Font] = []
     name = ""
     fnc = fnd = fno = b""
-    fni = fnm = fng = fnn = b""
+    fni = fnm = fnn = b""
+    patterns: List[bytes] = []
     in_font = False
 
     for f in fields:
@@ -489,7 +492,8 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
             in_font = True
             name = _decode_name(f.data[:8])
             fnc = fnd = fno = b""
-            fni = fnm = fng = fnn = b""
+            fni = fnm = fnn = b""
+            patterns.clear()
         elif not in_font:
             continue
         elif f.sf_id == FNC:
@@ -503,11 +507,12 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
         elif f.sf_id == FNM:
             fnm += f.data
         elif f.sf_id == FNG:
-            fng += f.data
+            patterns.append(f.data)
         elif f.sf_id == FNN:
             fnn += f.data
         elif f.sf_id == EFN:
             in_font = False
+            fng = b"".join(patterns)
             tech = fnc[1] if len(fnc) > 1 else 0
             typeface = _decode_name(fnd[:32]) if fnd else ""
             typeface = typeface.split("@")[0].strip()  # drop GRID suffix
@@ -516,6 +521,7 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
             orientations = 1
             outline_format = ""
             units_per_em = 0
+            cid_face = None
             outline_glyphs: Dict[str, "type1.Glyph"] = {}
             if tech == PATTECH_RASTER and fnm and fng:
                 try:
@@ -534,8 +540,17 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
                 except (struct.error, IndexError) as exc:
                     logger.warning("FOCA FNI metrics decode failed for "
                                    "%s: %s", name, exc)
-                outline_format = _sniff_outline_format(fng)
-                units_per_em, outline_glyphs = _decode_outlines(fng, chars)
+                if tech == 0x1E and fng[:4] != b"OTTO":  # FOCA CID-keyed FNG objects
+                    try:
+                        cid_face = CidFont(fng)
+                    except ValueError:
+                        pass
+                if cid_face is not None:
+                    outline_format = "FOCA CID-keyed Type 1 outline"
+                    units_per_em = cid_face.units_per_em
+                else:
+                    outline_format = _sniff_outline_format(fng)
+                    units_per_em, outline_glyphs = _decode_outlines(fng, chars)
             # FNC pattern resolution (bytes 24-25, pels per 10 inches) and
             # FND nominal point size (bytes 34-35, tenths of a point) give
             # the pel↔point↔em relationship the renderer needs.
@@ -569,6 +584,7 @@ def parse_fonts(fields: List[StructuredField]) -> List[Font]:
                     point_size=point_size,
                     fixed_metrics_dpi=fixed_dpi,
                     space_increment=struct.unpack(">H", upright[8:10])[0] if upright else None,
+                    cid_face=cid_face,
                 )
             )
     return fonts

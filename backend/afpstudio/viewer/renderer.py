@@ -111,11 +111,12 @@ def _read_fields(
 class PageResourceCache:
     """Bounded shared resources for one scan or export of a source snapshot."""
 
-    def __init__(self, path, index, *, inline_fonts=None, preview_inline_fonts=False):
+    def __init__(self, path, index, *, inline_fonts=None, preview_inline_fonts=False, goca_device_dpi=None):
         self.index = index
         self.shared = select_global_fields(index)
         self.inline_fonts = inline_fonts.faces if inline_fonts else None
         self.preview_inline_fonts = preview_inline_fonts
+        self.goca_device_dpi = goca_device_dpi
         if inline_fonts and inline_fonts.container_fields:
             self.shared = [i for i in self.shared if i not in inline_fonts.container_fields]
         self.shared_bytes = sum(index.lengths[i] for i in self.shared)
@@ -277,9 +278,10 @@ class PageRenderer:
             with self.path.open("rb") as handle:
                 fields = _read_fields(handle, self.index, selection, cache.cached if cache else None)
             pages = extract_pages(fields, self.codepage, self.embed_small_fonts,
-                                  font_resource_cache=cache.fonts if cache else None,
+                                  font_resource_cache=resources.fonts if resources is not None else None,
                                   inline_fonts=resources.inline_fonts if resources is not None else None,
-                                  preview_inline_fonts=resources is not None and resources.preview_inline_fonts)
+                                  preview_inline_fonts=resources is not None and resources.preview_inline_fonts,
+                                  goca_device_dpi=resources.goca_device_dpi if resources is not None else None)
             if not pages:
                 raise RenderError("No renderable page was produced.")
             # Only the requested page bracket survives the replay, so the

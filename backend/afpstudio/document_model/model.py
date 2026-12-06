@@ -19,22 +19,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from readafp.parser import SF_NAMES
-
+from afpstudio.parser_adapters.contract import compare_with_local
 from afpstudio.preflight.engine import PreflightResult, run_preflight
 from afpstudio.preflight.media import (
-    MediumMapDefinition,
     MediaAnalysis,
-    analyse_media,
+    MediumMapDefinition,
     analyse_external_form,
+    analyse_media,
 )
 from afpstudio.printer_profiles.schema import PrinterProfile
-from afpstudio.parser_adapters.contract import compare_with_local
+from afpstudio.security.paths import PathError, safe_output_path
 from afpstudio.viewer.cache import PageCache
 from afpstudio.viewer.index import DocumentIndex, build_index
 from afpstudio.viewer.renderer import PageRenderer, PageResourceCache
 from afpstudio.viewer.resources import preflight_resources
-from afpstudio.security.paths import PathError, safe_output_path
+from readafp.parser import SF_NAMES
 
 
 class SourceChangedError(RuntimeError):
@@ -166,6 +165,8 @@ class DocumentSession:
         """Render one page, using the cache when there is one."""
         self.check_sources()
         variant = "native-preview" if resources is not None and resources.preview_inline_fonts else ""
+        if resources is not None and resources.goca_device_dpi is not None:
+            variant += f":goca-{resources.goca_device_dpi}"
         if cache is not None:
             cached = cache.get(self.document_id, page, variant=variant)
             if cached is not None:

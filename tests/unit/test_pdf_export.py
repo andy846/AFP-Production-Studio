@@ -547,7 +547,7 @@ def test_invalid_or_truncated_diagnostic_codes_cannot_be_approved(engine, tmp_pa
     no_parts(tmp_path)
 
 
-@pytest.mark.parametrize("tail,corrupt", [(b"\xc1\x08\x00", True), (b"\x0c\x00", False)],
+@pytest.mark.parametrize("tail,corrupt", [(b"\xc1\x08\x00", True), (b"\x0c\x03", False)],
                          ids=["truncated-order", "unsupported-order"])
 def test_real_goca_corruption_is_fatal_but_unsupported_orders_can_be_approved(engine, tmp_path, tail, corrupt):
     import struct

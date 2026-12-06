@@ -4,25 +4,29 @@ Only one page raster is retained. PDF object offsets and page references are
 the only writer state that grows with the document. SVG validation is imported
 at call time so conversion may dispatch here without an import cycle.
 """
-from array import array
 import io
 import json
 import math
 import os
-from pathlib import Path
 import re
 import tempfile
+import zlib
+from array import array
+from pathlib import Path
 from time import perf_counter
 from xml.etree.ElementTree import tostring
-import zlib
 
-from PIL import Image
 import resvg_py
+from PIL import Image
 
 from afpstudio.security.paths import PathError, publish_temporary, safe_output_path
 
 _FONT_ISSUES = frozenset({"TRUETYPE_FONT_NOT_VERIFIED", "GLYPH_NOT_RENDERED",
                           "TEXT_NOT_FULLY_RENDERED", "FONT_OR_TEXT_APPROXIMATION"})
+
+# The standalone PDF's virtual presentation device. GOCA images with no
+# declared source resolution map one point to one pel of this device.
+STANDALONE_PDF_DPI = 300
 
 
 def _text(value, limit=512):

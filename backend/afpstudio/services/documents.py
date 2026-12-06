@@ -186,7 +186,11 @@ class DocumentService:
         from PIL import Image
 
         from afpstudio.engineering.conversion import validate_svg
-        from afpstudio.engineering.pdf_export import _diagnostics, _geometry
+        from afpstudio.engineering.pdf_export import (
+            STANDALONE_PDF_DPI,
+            _diagnostics,
+            _geometry,
+        )
 
         document = state.document
         width, height, _, _ = _geometry(document, page_index0, request.dpi)
@@ -196,7 +200,8 @@ class DocumentService:
             except InlineFontLimitError:
                 fonts = None
             resources = PageResourceCache(document.path, document.index, inline_fonts=fonts,
-                                          preview_inline_fonts=True)
+                                          preview_inline_fonts=True,
+                                          goca_device_dpi=STANDALONE_PDF_DPI)
             context.check_cancelled()
             document.check_sources()
             state.preview_resources = resources

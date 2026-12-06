@@ -16,13 +16,14 @@ bilevel and 8-bit grayscale rebuilt as PNG (stdlib zlib only),
 T.6 Group 4 bilevel data decoded locally through Pillow/libtiff,
 JPEG-compressed data passed through untouched, and band-interleaved
 CMYK (one grayscale JPEG per ink plane) handed to the renderer as four
-plane blobs for optical composition.
+plane blobs for optical composition. A single full-size tile may also
+carry TIFF LZW RGB planes or uncompressed CMYK planes.
 
 Reference: IOCA Reference, AFPC-0003-09 (docs/specs/ioca-reference-09.pdf).
 """
 
-import logging
 import io
+import logging
 import struct
 import warnings
 import zlib
@@ -36,6 +37,7 @@ COMPRESSION_NONE = 0x03
 COMPRESSION_JPEG = 0x83
 COMPRESSION_GROUP4 = 0x82
 COMPRESSION_IBM_MMR = 0x01
+COMPRESSION_LZW = 0x0D
 MAX_GROUP4_PIXELS = 64_000_000
 MAX_GROUP4_BYTES = 16 * 1024 * 1024
 
@@ -91,6 +93,51 @@ class IocaImage:
     recording: int = 1  # RIDIC; only top-to-bottom is decoded for Group 4
     bit_order: int = 0
     parse_issues: List[str] = field(default_factory=list)
+    tiled: bool = False
+
+
+def _single_planar_tile_size(data: bytes, bits: int, compression: int) -> Optional[Tuple[int, int]]:
+    """Recognize the supported zero-offset tile before decoding its planes."""
+    fields = iter_sdfs(data)
+    header = (
+        (0x70, b""),
+        (0x91, b"\xff"),
+        (0xFEBB, b"\x00\x00"),  # No separate table of tile positions.
+        (0x8C, b""),
+        (0xB5, bytes(8)),
+    )
+    if any(next(fields, None) != parameter for parameter in header):
+        return None
+    size = next(fields, None)
+    if size is None or size[0] != 0xB6 or len(size[1]) != 8:
+        return None
+    encoding = (0x95, bytes([compression, 1, 0]))
+    if bits == 24:
+        format_fields = (
+            encoding,
+            (0x96, b"\x18"),
+            (0x98, bytes.fromhex("03080808")),
+            (0x9B, bytes.fromhex("0001000000080808")),  # RGB, 8 bits/plane.
+        )
+    else:
+        format_fields = (
+            encoding,
+            (0x96, b"\x20"),
+            (0x98, bytes.fromhex("0408080808")),
+            (0x9B, bytes.fromhex("000400000008080808")),  # CMYK, 0 = no ink.
+        )
+    if any(next(fields, None) != parameter for parameter in format_fields):
+        return None
+    for code, params in fields:
+        if code == 0xFE9C and len(params) > 3 and params[1:3] == b"\0\0":
+            continue
+        if ((code, params) == (0x8D, b"")
+                and next(fields, None) == (0x93, b"")
+                and next(fields, None) == (0x71, b"")
+                and next(fields, None) is None):
+            return struct.unpack(">II", size[1])
+        break
+    return None
 
 
 def parse_image_segment(data: bytes) -> Optional[IocaImage]:
@@ -100,6 +147,8 @@ def parse_image_segment(data: bytes) -> Optional[IocaImage]:
     chunks = bytearray()
     seen = False
     for code, params in iter_sdfs(data, issues=img.parse_issues):
+        if code in (0x8C, 0x8D, 0xB5, 0xB6, 0xFEBB):
+            img.tiled = True
         if code == 0x94 and len(params) >= 9:  # Image Size
             seen = True
             img.hres = int.from_bytes(params[1:3], "big")
@@ -125,6 +174,14 @@ def parse_image_segment(data: bytes) -> Optional[IocaImage]:
         return None
     img.data = bytes(chunks)
     img.bands = {num: bytes(buf) for num, buf in bands.items()}
+    planar_rgb = img.bits == 24 and img.compression in (COMPRESSION_NONE, COMPRESSION_LZW)
+    raw_cmyk = img.bits == 32 and img.compression == COMPRESSION_NONE
+    if img.tiled and (planar_rgb or raw_cmyk):
+        dimensions = _single_planar_tile_size(data, img.bits, img.compression)
+        if dimensions is None:
+            img.parse_issues.append("Unsupported or malformed planar IOCA tile layout.")
+        else:
+            img.width, img.height = dimensions
     if not img.data and len(img.bands) == 1:
         # Single-band data (e.g. a JPEG stream in band 1) is just image
         # data delivered through the banded SDF.
@@ -266,6 +323,11 @@ def image_blob(img: IocaImage) -> Optional[Tuple[str, bytes]]:
         return _group4_blob(img)
     if img.compression == COMPRESSION_IBM_MMR:
         return _ibm_mmr_blob(img)
+    if img.compression == COMPRESSION_LZW and img.tiled or (
+            img.compression == COMPRESSION_NONE and img.bits == 24 and img.tiled):
+        return _planar_rgb_blob(img)
+    if img.compression == COMPRESSION_NONE and img.bits == 32 and img.tiled:
+        return _planar_cmyk_blob(img)
     if img.compression in (0x09, 0x0C, 0x0D, 0x80, 0x81):
         if (img.recording != 1 or img.bit_order not in (0, 1) or img.bits not in (1, 8, 24)
                 or not 0 < img.width <= 65535 or not 0 < img.height <= 65535
@@ -322,6 +384,53 @@ def image_blob(img: IocaImage) -> Optional[Tuple[str, bytes]]:
         return "image/png", pack_png(img.width, img.height, 8, 2, row_bytes,
                                  img.data)
     return None
+
+
+def _planar_rgb_blob(img: IocaImage) -> Optional[Tuple[str, bytes]]:
+    area = img.width * img.height
+    if (img.parse_issues or img.data or img.bits != 24 or img.recording != 1
+            or img.bit_order != 0 or not 0 < img.width <= 65535
+            or not 0 < img.height <= 65535 or area * 3 > 64_000_000
+            or set(img.bands) != {1, 2, 3}):
+        return None
+    if (img.compression == COMPRESSION_LZW
+            and sum(len(plane) for plane in img.bands.values()) > MAX_GROUP4_BYTES):
+        return None
+    if img.compression == COMPRESSION_NONE and any(len(plane) != area for plane in img.bands.values()):
+        return None
+    pixels = bytearray(area * 3)
+    try:
+        for component, band in enumerate((1, 2, 3)):
+            plane = img.bands[band]
+            if img.compression == COMPRESSION_LZW:
+                plane = _fax_pixels(img.width, img.height, plane, 5, bits=8)
+            if len(plane) != area:
+                return None
+            pixels[component::3] = plane
+        return "image/png", pack_png(img.width, img.height, 8, 2, img.width * 3, pixels)
+    except (ImportError, OSError, ValueError, Warning):
+        return None
+
+
+def _planar_cmyk_blob(img: IocaImage) -> Optional[Tuple[str, bytes]]:
+    """Composite four uncompressed subtractive ink planes into preview RGB."""
+    area = img.width * img.height
+    if (img.parse_issues or img.data or img.recording != 1 or img.bit_order != 0
+            or not 0 < img.width <= 65535 or not 0 < img.height <= 65535
+            or area * 4 > 64_000_000 or set(img.bands) != {1, 2, 3, 4}
+            or any(len(plane) != area for plane in img.bands.values())):
+        return None
+    try:
+        from PIL import Image
+
+        size = (img.width, img.height)
+        planes = [Image.frombytes("L", size, img.bands[band]) for band in (1, 2, 3, 4)]
+        # Like the existing JPEG plane compositing, use (1 - ink) * (1 - black)
+        # for display. This device-dependent source has no ICC profile here.
+        rgb = Image.merge("CMYK", planes).convert("RGB")
+        return "image/png", pack_png(*size, 8, 2, img.width * 3, rgb.tobytes())
+    except (ImportError, OSError, ValueError, Warning):
+        return None
 
 
 def cmyk_jpeg_bands(img: IocaImage) -> Optional[List[bytes]]:

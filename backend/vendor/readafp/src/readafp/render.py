@@ -179,7 +179,7 @@ def _word_spacing(run) -> str:
     if run.space_width is None:
         return ""
     default_space = _ARIAL_SPACE_RATIO * run.font_size
-    delta = run.space_width - default_space
+    delta = run.space_width / run.horizontal_ratio - default_space
     floor = -0.12 * run.font_size
     if delta < floor:
         delta = floor
@@ -189,9 +189,14 @@ def _word_spacing(run) -> str:
 def _vector_graphic_markup(vg: VectorGraphic) -> str:
     """Nested <svg> that maps GPS coordinates to L-unit page space."""
     g = vg.graphic
+    view_box = f"0 0 {g.gps_w} {g.gps_h}"
+    aspect = ""
+    if vg.view_box is not None:
+        view_box = " ".join(f"{value:.8g}" for value in vg.view_box)
+        aspect = ' preserveAspectRatio="none"'
     inner = (
         f'<svg x="{vg.x}" y="{vg.y}" width="{vg.width}" height="{vg.height}" '
-        f'viewBox="0 0 {g.gps_w} {g.gps_h}" overflow="hidden">'
+        f'viewBox="{view_box}"{aspect} overflow="hidden">'
         f"{g.svg}"
         f"</svg>"
     )
@@ -199,6 +204,73 @@ def _vector_graphic_markup(vg: VectorGraphic) -> str:
     # works everywhere.
     xf = _rotate_attr(vg.rotate)
     return f"<g{xf}>{inner}</g>" if xf else inner
+
+
+def _append_layer(parts, page, glyph_ids, start, end):
+    rule_start, image_start, graphic_start, text_start = start
+    rule_end, image_end, graphic_end, text_end = end
+    for rule in page.rules[rule_start:rule_end]:
+        # Rules extend from the current position in the +I/+B direction
+        # (negative length or width extends the other way).
+        if rule.axis == "I":
+            x, y = rule.x, rule.y
+            w, h = rule.length, rule.thickness
+        else:
+            x, y = rule.x, rule.y
+            w, h = rule.thickness, rule.length
+        if w < 0:
+            x, w = x + w, -w
+        if h < 0:
+            y, h = y + h, -h
+        src = f' data-src="{rule.src}"' if rule.src is not None else ""
+        parts.append(
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}"{src} '
+            f'fill={quoteattr(rule.color)}/>'
+        )
+    for img in page.images[image_start:image_end]:
+        parts.append(_image_markup(img))
+    for vg in page.graphics[graphic_start:graphic_end]:
+        parts.append(_vector_graphic_markup(vg))
+    for i in range(text_start, text_end):
+        run = page.texts[i]
+        if run.outlines is not None:
+            sx, sy, placements = run.outlines
+            rotate = f" rotate({run.orientation})" if run.orientation else ""
+            parts.append(f'<g transform="translate({run.x} {run.y}){rotate}" fill={quoteattr(run.color)}>')
+            for offset, path in placements:
+                parts.append(f'<use href="#{glyph_ids[path]}" '
+                             f'transform="translate({offset:.8g} 0) scale({sx:.8g} {-sy:.8g})"/>')
+            parts.append("</g>")
+            continue
+        weight = ' font-weight="bold"' if run.font_weight == "bold" else ""
+        family = (
+            f" font-family={quoteattr(run.font_family)}"
+            if run.font_family != "Arial"
+            else ""
+        )
+        src = f' data-src="{run.src}"' if run.src is not None else ""
+        rot = (
+            f' transform="rotate({run.orientation},{run.x},{run.y})"'
+            if run.orientation
+            else ""
+        )
+        if run.horizontal_ratio != 1.0:
+            transforms = f"translate({run.x} {run.y})"
+            if run.orientation:
+                transforms += f" rotate({run.orientation})"
+            transforms += f" scale({run.horizontal_ratio:.8g} 1) translate({-run.x} {-run.y})"
+            rot = f' transform="{transforms}"'
+        # SVI word-spacing and the implied-width fit both set a run's extent;
+        # when the AFP gives an explicit space width, prefer it over the
+        # next-run-position estimate so justified spaces aren't overridden.
+        ws = _word_spacing(run)
+        width = ws if ws else _fit(page.texts, i)
+        parts.append(
+            f'<text x="{run.x}" y="{run.y}" font-size="{run.font_size}"'
+            f"{family}{weight}{src}{rot}{width}"
+            f"{_fidelity_attr(run.notes)} "
+            f'fill={quoteattr(run.color)}>{escape(run.text)}</text>'
+        )
 
 
 def page_to_svg(page: Page) -> str:
@@ -253,61 +325,10 @@ def page_to_svg(page: Page) -> str:
         parts.append("<defs>" + "".join(
             f'<path id="{name}" d={quoteattr(path)}/>' for path, name in glyph_ids.items()
         ) + "</defs>")
-    for rule in page.rules:
-        # Rules extend from the current position in the +I/+B direction
-        # (negative length or width extends the other way).
-        if rule.axis == "I":
-            x, y = rule.x, rule.y
-            w, h = rule.length, rule.thickness
-        else:
-            x, y = rule.x, rule.y
-            w, h = rule.thickness, rule.length
-        if w < 0:
-            x, w = x + w, -w
-        if h < 0:
-            y, h = y + h, -h
-        src = f' data-src="{rule.src}"' if rule.src is not None else ""
-        parts.append(
-            f'<rect x="{x}" y="{y}" width="{w}" height="{h}"{src} '
-            f'fill={quoteattr(rule.color)}/>'
-        )
-    for img in page.images:
-        parts.append(_image_markup(img))
-    for vg in page.graphics:
-        parts.append(_vector_graphic_markup(vg))
-    for i, run in enumerate(page.texts):
-        if run.outlines is not None:
-            sx, sy, placements = run.outlines
-            rotate = f" rotate({run.orientation})" if run.orientation else ""
-            parts.append(f'<g transform="translate({run.x} {run.y}){rotate}" fill={quoteattr(run.color)}>')
-            for offset, path in placements:
-                parts.append(f'<use href="#{glyph_ids[path]}" '
-                             f'transform="translate({offset:.8g} 0) scale({sx:.8g} {-sy:.8g})"/>')
-            parts.append("</g>")
-            continue
-        weight = ' font-weight="bold"' if run.font_weight == "bold" else ""
-        family = (
-            f" font-family={quoteattr(run.font_family)}"
-            if run.font_family != "Arial"
-            else ""
-        )
-        src = f' data-src="{run.src}"' if run.src is not None else ""
-        rot = (
-            f' transform="rotate({run.orientation},{run.x},{run.y})"'
-            if run.orientation
-            else ""
-        )
-        # SVI word-spacing and the implied-width fit both set a run's extent;
-        # when the AFP gives an explicit space width, prefer it over the
-        # next-run-position estimate so justified spaces aren't overridden.
-        ws = _word_spacing(run)
-        width = ws if ws else _fit(page.texts, i)
-        parts.append(
-            f'<text x="{run.x}" y="{run.y}" font-size="{run.font_size}"'
-            f"{family}{weight}{src}{rot}{width}"
-            f"{_fidelity_attr(run.notes)} "
-            f'fill={quoteattr(run.color)}>{escape(run.text)}</text>'
-        )
+    start = (0, 0, 0, 0)
+    for end in (*page.overlay_boundaries, page.paint_position()):
+        _append_layer(parts, page, glyph_ids, start, end)
+        start = end
     if page.truncated:
         parts.append(
             f'<text x="60" y="{page.height - 80}" font-size="200" '

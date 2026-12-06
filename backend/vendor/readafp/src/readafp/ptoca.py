@@ -21,14 +21,16 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from readafp.bcoca import barcode_png, parse_barcode
+from readafp.cidfont import CidFont
 from readafp.foca import Font, Glyph, parse_code_page, parse_fonts, scan_coded_fonts
 from readafp.gcgid import bridge_code_page
-from readafp.goca import GocaGraphic, draw_goca
+from readafp.goca import GocaGraphic, draw_goca, parse_gdd
+from readafp.im_image import MAX_IM_PIXELS, decode_im_image
 from readafp.ioca import cmyk_jpeg_bands, image_blob, parse_image_segment
-from readafp.parser import StructuredField, SF_NAMES
+from readafp.parser import SF_NAMES, StructuredField
 from readafp.triplets import (
-    codec_for_cpgid,
     codec_for_codepage_name,
+    codec_for_cpgid,
     iter_triplets,
     mcf1_coded_font_names,
     mcf_font_resources,
@@ -132,6 +134,9 @@ class FontInfo:
     inline_name: Optional[str] = None
     horizontal_size: int = 0
     character_rotation: int = 0
+    mcf_size_declared: bool = False
+    mcf_horizontal_ratio: float = 1.0
+    cid_face: Optional[CidFont] = None
 
 
 @dataclass
@@ -157,6 +162,8 @@ class TextRun:
     notes: List[FidelityNote] = field(default_factory=list)
     preview_only: bool = False  # visible placeholder, not extracted text
     outlines: Optional[tuple] = None  # scale x, scale y, (inline offset, path) pairs
+    horizontal_ratio: float = 1.0
+    declared_size: bool = False
 
 
 @dataclass
@@ -208,6 +215,7 @@ class VectorGraphic:
     graphic: GocaGraphic  # SVG fragment in GPS-unit coordinate space
     # Page-space rotation (angle_deg, cx, cy) for rotated text orientations.
     rotate: Optional[tuple] = None
+    view_box: Optional[Tuple[float, float, float, float]] = None
 
 
 @dataclass
@@ -228,6 +236,11 @@ class Page:
     truncated: bool = False  # content dropped after MAX_RUNS_PER_PAGE
     coded_text_incomplete: bool = False
     render_issues: List[dict] = field(default_factory=list)
+    deferred_segments: List[Tuple[str, int, int, int, Tuple[int, ...]]] = field(default_factory=list)
+    overlay_boundaries: List[Tuple[int, int, int, int]] = field(default_factory=list)
+
+    def paint_position(self) -> Tuple[int, int, int, int]:
+        return len(self.rules), len(self.images), len(self.graphics), len(self.texts)
 
     @property
     def plain_text(self) -> str:
@@ -379,6 +392,8 @@ def _substitute_font(typeface: str) -> Optional[Tuple[str, str]]:
         return "Courier New, monospace", weight
     if "TIMES" in t or "ROMAN" in t or "SERIF" in t:
         return "Times New Roman, serif", weight
+    if "ARIAL" in t and "NARROW" in t:
+        return "Arial Narrow, Arial, sans-serif", weight
     if "HELVETICA" in t or "ARIAL" in t or "SANS" in t:
         return "Arial, sans-serif", weight
     return None
@@ -424,9 +439,50 @@ def _coded_font_point_size(name: str) -> Optional[float]:
 # Short label for a CSS font stack, for fidelity notes ("…rendered as Arial").
 _FAMILY_LABEL = {
     "Arial, sans-serif": "Arial",
+    "Arial Narrow, Arial, sans-serif": "Arial Narrow (or Arial if unavailable)",
     "Times New Roman, serif": "Times New Roman",
     "Courier New, monospace": "Courier New",
 }
+
+
+@dataclass(frozen=True)
+class _McfFont:
+    name: str
+    height: int
+    horizontal: int
+    utf16: bool
+    character_rotation: int
+
+
+def _mcf2_coded_fonts(data: bytes) -> Dict[int, _McfFont]:
+    """Read named coded fonts and explicit outline metrics in MCF format 2."""
+    result: Dict[int, _McfFont] = {}
+    pos = 0
+    while pos + 2 <= len(data):
+        length = _u16(data, pos)
+        if length < 2 or pos + length > len(data):
+            break
+        local_id = None
+        name = ""
+        height = horizontal = rotation = 0
+        utf16 = False
+        for tid, value in iter_triplets(data[pos + 2:pos + length]):
+            if tid == 0x24 and len(value) == 2 and value[0] in (0, 5):
+                local_id = value[1]
+            elif tid == 0x02 and len(value) > 2 and value[:2] == b"\x8e\x00":
+                name = value[2:].decode("cp500").strip()
+            elif tid == 0x1F and 7 <= len(value) <= 18:
+                height = _u16(value, 2)
+            elif tid == 0x5D and len(value) == 2:
+                horizontal = _u16(value)
+            elif tid == 0x26 and len(value) == 2:
+                rotation = _u16(value)
+            elif tid == 0x50 and len(value) == 4:
+                utf16 = value[2:] == b"\x72\x00"
+        if local_id is not None and name:
+            result[local_id] = _McfFont(name, height, horizontal, utf16, rotation)
+        pos += length
+    return result
 
 
 def _typeface_label(cs_name: str, typefaces: Dict[str, str]) -> str:
@@ -682,13 +738,13 @@ class _TextState:
                 self._preview_font_fallback(page)
                 verify_inline = False
             coded = self.coded_raster_fonts.get(self.font_id)
-            if not verify_inline and coded is not None:
+            if not verify_inline and not info.utf16_text and coded is not None:
                 self._emit_coded_raster(page, p, coded, size)
                 return
             emb = self.embedded_text_fonts.get(self.font_id)
-            if not verify_inline and emb is not None:
+            if not verify_inline and not info.utf16_text and emb is not None:
                 drawn = (
-                    self._emit_embedded_outlines(page, p, emb, size)
+                    self._emit_embedded_outlines(page, p, emb, size, info.mcf_horizontal_ratio)
                     if emb.outline_glyphs
                     else self._emit_embedded_glyphs(page, p, emb, size)
                 )
@@ -700,16 +756,26 @@ class _TextState:
             # Default size is ~12pt in the page's own resolution (1440/inch
             # gives 240; FOP emits 240/inch where 12pt is just 40).
             cp = self.font_codepages.get(self.font_id, self.codepage)
-            if info.utf16_text and self.font_id not in self.font_codepages:
+            if info.utf16_text and (not info.data_object_font or self.font_id not in self.font_codepages):
                 used_codec, n_sub = "utf-16-be", 0
                 try:
                     decoded = p.decode(used_codec)
                 except UnicodeDecodeError:
                     _render_issue(page, "TEXT_NOT_FULLY_RENDERED", self.field_offset,
-                                  "A TrueType text run contains invalid UTF-16.")
+                                  "A text run contains invalid UTF-16.")
                     return
                 text = _strip_controls(decoded)
                 n_stripped = len(decoded) - len(text)
+                if info.cid_face is not None and decoded and not n_stripped:
+                    if self._emit_inline_font(page, text, info, info.cid_face, cid=True):
+                        return
+                    unmapped = sorted({ord(char) for char in text if info.cid_face.cid_for_char(char) is None})
+                    if unmapped:
+                        codes = ", ".join(f"U+{code:04X}" for code in unmapped[:4])
+                        if len(unmapped) > 4:
+                            codes += ", …"
+                        _render_issue(page, "CID_GLYPH_NOT_MAPPED", self.field_offset,
+                                      f"The embedded AFP font has no glyph mapping for {codes}.")
                 if verify_inline and decoded:
                     face = self.inline_fonts.get(info.inline_name)
                     if face is not None and not n_stripped and self._emit_inline_font(page, text, info, face):
@@ -722,7 +788,8 @@ class _TextState:
                 # The Unicode declaration makes these runs readable in preview.
                 # Keep newly decoded runs out of strict PDF output until the
                 # renderer can reconcile their shapes with the source font.
-                if not self.preview_inline_fonts and text and not text.isascii() and text != _decode_trn(p, cp):
+                if (info.data_object_font and not self.preview_inline_fonts and text
+                        and not text.isascii() and text != _decode_trn(p, cp)):
                     _render_issue(page, "TRUETYPE_FONT_NOT_VERIFIED", self.field_offset,
                                   "The preview cannot verify the source TrueType font's glyphs and metrics.")
             else:
@@ -788,8 +855,11 @@ class _TextState:
                             font_weight=info.weight,
                             orientation=self.orientation,
                             src=self.field_offset,
+                            fit=not info.mcf_size_declared,
                             space_width=sw,
                             notes=notes,
+                            horizontal_ratio=info.mcf_horizontal_ratio,
+                            declared_size=info.mcf_size_declared,
                         )
                     )
                 else:
@@ -798,11 +868,11 @@ class _TextState:
             # by the SVI width when one is in effect (so a justified line's
             # later runs still land in the right place).
             n_space = text.count(" ")
-            glyph_adv = (len(text) - n_space) * size * _CHAR_ADVANCE_RATIO
+            glyph_adv = (len(text) - n_space) * size * _CHAR_ADVANCE_RATIO * info.mcf_horizontal_ratio
             space_adv = n_space * (
                 self.space_increment
                 if self.space_increment is not None
-                else size * _CHAR_ADVANCE_RATIO
+                else size * _CHAR_ADVANCE_RATIO * info.mcf_horizontal_ratio
             )
             self.i += int(glyph_adv + space_adv)
             if text:
@@ -823,22 +893,30 @@ class _TextState:
                           "The original TrueType text could not be drawn reliably. "
                           "Preview may display a substitute font.")
 
-    def _emit_inline_font(self, page, text, info, face):
+    def _emit_inline_font(self, page, text, info, face, *, cid=False):
+        if cid:
+            vertical_size = round(info.size_pt * 20) if info.mcf_size_declared and info.size_pt else 0
+            horizontal_size = vertical_size * info.mcf_horizontal_ratio
+            units, get_glyph = face.units_per_em, face.svg_glyph
+        else:
+            vertical_size = info.size
+            horizontal_size = info.horizontal_size or vertical_size
+            units, get_glyph = face.units, face.glyph
         # Existing PTOCA handles rotations approximately. Only use its
         # coordinates here after explicit placement in supported I/B axes.
         if (not self.inline_position_verified or not self.baseline_position_verified
-                or not self.inline_orientation_verified or not info.size or info.character_rotation
+                or not self.inline_orientation_verified or not vertical_size or info.character_rotation
                 or self.wrap_width is not None or not self._matches_page_geometry(page)):
             return False
-        scale_y = info.size * page.units_per_inch / (1440 * face.units)
-        scale_x = (info.horizontal_size or info.size) * page.units_per_inch / (1440 * face.units)
+        scale_y = vertical_size * page.units_per_inch / (1440 * units)
+        scale_x = horizontal_size * page.units_per_inch / (1440 * units)
         dx = 0.0
         paths = []
         for char in text:
             if (unicodedata.category(char).startswith("M")
                     or unicodedata.bidirectional(char) in {"R", "AL", "AN"}):
                 return False
-            glyph = face.glyph(char)
+            glyph = get_glyph(char)
             if glyph is None:
                 return False
             shape, width = glyph
@@ -861,8 +939,9 @@ class _TextState:
                 270: (self.b, page.height - self.i),
             }[self.orientation]
             page.texts.append(TextRun(x=x, y=y, text=text, color=self.color, font_id=self.font_id,
-                                      font_size=round(scale_y * face.units), orientation=self.orientation,
-                                      src=self.field_offset, fit=False, outlines=(scale_x, scale_y, paths)))
+                                      font_size=round(scale_y * units), orientation=self.orientation,
+                                      src=self.field_offset, fit=False, outlines=(scale_x, scale_y, paths),
+                                      declared_size=True))
         self.i += round(dx)
         return True
 
@@ -1084,7 +1163,8 @@ class _TextState:
         return True
 
     def _emit_embedded_outlines(
-        self, page: Page, data: bytes, emb: "_EmbeddedFont", size: int
+        self, page: Page, data: bytes, emb: "_EmbeddedFont", size: int,
+        horizontal_ratio: float = 1.0,
     ) -> bool:
         """Draw a TRN run with the file's own embedded outline glyphs.
 
@@ -1121,21 +1201,24 @@ class _TextState:
         if paths:
             fill = self.color or DEFAULT_COLOR
             ox, oy, rot = self._oriented_origin()
+            svg = f'<path d="{"".join(paths)}" fill="{fill}"/>'
+            if horizontal_ratio != 1.0:
+                svg = f'<g transform="scale({horizontal_ratio:.8g} 1)">{svg}</g>'
             page.graphics.append(
                 VectorGraphic(
                     x=ox,
                     y=oy - round(ascent * scale),
-                    width=max(1, round(x_design * scale)),
+                    width=max(1, round(x_design * scale * horizontal_ratio)),
                     height=max(1, round(box_h * scale)),
                     graphic=GocaGraphic(
-                        svg=f'<path d="{"".join(paths)}" fill="{fill}"/>',
-                        gps_w=max(1, round(x_design)),
+                        svg=svg,
+                        gps_w=max(1, round(x_design * horizontal_ratio)),
                         gps_h=box_h,
                     ),
                     rotate=rot,
                 )
             )
-        self.i += round(x_design * scale)
+        self.i += round(x_design * scale * horizontal_ratio)
         return True
 
     def _oriented_origin(self) -> tuple:
@@ -1176,7 +1259,7 @@ def _estimate_font_sizes(page: Page, known_fonts: Dict[int, FontInfo]) -> None:
     # pollute the vertical axis the way they do horizontal gaps.
     baselines: dict = {}
     for r in page.texts:
-        if r.font_id not in sized:
+        if not r.declared_size and r.font_id not in sized:
             baselines.setdefault(r.font_id, set()).add(r.y)
     pitch_est: dict = {}
     # The same font can be used in both a tightly spaced address and a
@@ -1186,7 +1269,7 @@ def _estimate_font_sizes(page: Page, known_fonts: Dict[int, FontInfo]) -> None:
     from bisect import bisect_right
     columns: dict = {}
     for run in page.texts:
-        if run.font_id not in sized and run.orientation == 0:
+        if not run.declared_size and run.font_id not in sized and run.orientation == 0:
             columns.setdefault((run.font_id, run.x), set()).add(run.y)
     repeated: dict = {}
     for (fid, _x), positions in columns.items():
@@ -1220,6 +1303,7 @@ def _estimate_font_sizes(page: Page, known_fonts: Dict[int, FontInfo]) -> None:
             and b.x > a.x
             and a.text
             and a.font_id not in sized
+            and not a.declared_size
             and a.font_id not in pitch_est
         ):
             per_char = (b.x - a.x) / (len(a.text) + 1)
@@ -1227,7 +1311,7 @@ def _estimate_font_sizes(page: Page, known_fonts: Dict[int, FontInfo]) -> None:
                 samples.setdefault(a.font_id, []).append(per_char)
 
     for run in page.texts:
-        if run.font_id in sized:
+        if run.declared_size or run.font_id in sized:
             continue  # MDR declared an exact size; nothing approximated
         inferred = False
         if run.font_id in pitch_est:
@@ -1318,6 +1402,40 @@ def _parse_obp(data: bytes) -> Tuple[int, int]:
     x = int.from_bytes(data[2:5], "big", signed=True)
     y = int.from_bytes(data[5:8], "big", signed=True)
     return x, y
+
+
+def _axis_aligned_object(obp: Optional[bytes]) -> bool:
+    # Page/overlay coordinates, with zero content origin and upright axes.
+    return (obp is not None and len(obp) == 24 and obp[:2] == b"\x01\x17"
+            and obp[8:23] == bytes.fromhex("00002d000000000000000000002d00")
+            and obp[23] in (0, 1))
+
+
+def _image_area_fill(obd, obp, descriptor, mapping, page_upi) -> Optional[VectorGraphic]:
+    """Render a complete OEG that paints an RGB background without IPD."""
+    if (obd is None or descriptor is None or len(descriptor) != 9
+            or mapping != b"\x00\x05\x03\x04\x10" or not _axis_aligned_object(obp)):
+        return None
+    triplets = list(iter_triplets(obd))
+    if [kind for kind, _ in triplets] != [0x43, 0x4B, 0x4C, 0x4E]:
+        return None
+    _, units, extent, color = (value for _, value in triplets)
+    if (len(units) != 6 or units[:2] != bytes(2) or len(extent) != 7
+            or len(color) != 13 or color[:10] != bytes.fromhex("00010000000008080800")):
+        return None
+    dpi = _u16(units, 2)
+    if (not dpi or _u16(units, 4) != dpi or descriptor[:5] != b"\x00" + units[2:]):
+        return None
+    _, w, h = _parse_obd(obd)
+    if not w or not h or (_u16(descriptor, 5), _u16(descriptor, 7)) != (w, h):
+        return None
+    x, y = _parse_obp(obp)
+    scale = page_upi * 10 / dpi
+    path = f'<rect x="0" y="0" width="1" height="1" fill="#{color[10:].hex()}"/>'
+    return VectorGraphic(x, y, w * scale, h * scale, GocaGraphic(path, 1, 1), view_box=(0, 0, 1, 1))
+
+
+_IM_FIELDS = {0xD3A67B, 0xD3A77B, 0xD3AC7B, 0xD3EE7B, 0xD3A97B}
 
 
 def _finish_image_object(
@@ -1491,7 +1609,7 @@ def extract_pages(
     fields: List[StructuredField], codepage: str = "cp500",
     embed_small_fonts: bool = False,
     *, font_resource_cache: Optional[dict] = None, inline_fonts: Optional[dict] = None,
-    preview_inline_fonts: bool = False,
+    preview_inline_fonts: bool = False, goca_device_dpi: Optional[int] = None,
 ) -> List[Page]:
     """Walk a parsed document and build a rough page model per BPG...EPG.
 
@@ -1512,6 +1630,7 @@ def extract_pages(
     implicit_state: Optional[_TextState] = None
     pgd_default: Optional[Tuple[int, int, int]] = None
     fonts: Dict[int, FontInfo] = {}
+    named_mcf_fonts = set()
     font_codepages: Dict[int, str] = {}
     # Embedded font resources, for drawing text in the file's own raster
     # glyphs: code pages (name → code-point→GCGID) and character sets
@@ -1553,6 +1672,7 @@ def extract_pages(
         for font in _parsed_fonts
         if font.outline_glyphs and font.name
     }
+    char_set_cid_faces = {font.name: font.cid_face for font in _parsed_fonts if font.cid_face and font.name}
     # Even when a char set's glyphs can't be drawn (its code page is
     # external), its typeface tells us a better substitute font than Arial.
     char_set_typefaces = {
@@ -1566,13 +1686,15 @@ def extract_pages(
     image_resources: Dict[str, _ImageObject] = {}
     loose_images: List[_ImageObject] = []
     resource_name: Optional[str] = None  # enclosing BRS or BPS token
-    page_segments: Dict[str, Page] = {}
+    page_segments: Dict[str, Optional[Page]] = {}
     segment_name: Optional[str] = None
     captures = []
-    overlays: Dict[str, Page] = {}  # BMO...EMO content, by name, for IPO
+    overlays: Dict[str, Optional[Page]] = {}  # Canonical names, None on collision
+    overlay_aliases: Dict[str, Optional[Page]] = {}
     mpo_map: Dict[int, str] = {}  # MPO: overlay local id -> name, for IPO-by-id
     in_overlay = False
-    overlay_name: Optional[str] = None
+    in_aeg = False
+    overlay_name: Optional[Tuple[str, str]] = None
     in_image = False
     image_ipd = bytearray()
     image_obd: Optional[bytes] = None
@@ -1584,6 +1706,8 @@ def extract_pages(
     in_graphic = False
     graphic_gdd = b""
     graphic_gads: List[bytes] = []
+    graphic_mapping = 0
+    legacy_im: Optional[Dict[int, bytes]] = None
     object_starts = {}
     document_issues = Page()
     known_extra_fields = {0xD3B15F, 0xD3A88A, 0xD3A78A, 0xD38C8A, 0xD3A98A,
@@ -1601,7 +1725,15 @@ def extract_pages(
                 _render_issue(target, "UNCLOSED_RESOURCE", f.offset,
                               "A resource definition was not closed before the page ended; its content is unverified.")
         owner = current if current is not None else document_issues
-        if f.sf_id not in SF_NAMES and f.sf_id not in known_extra_fields:
+        if f.sf_id == 0xD3A8C9:  # BAG
+            in_aeg = True
+        elif f.sf_id in (0xD3A9C9, 0xD3A8AF, 0xD3A9AF, 0xD3A8DF, 0xD3A9DF):
+            in_aeg = False
+        legacy_ctc = (f.sf_id == 0xD3A79B and in_aeg
+                      and f.data == b"\x00" * 8 + b"\x2d\x00")
+        legacy_image_field = f.sf_id == 0xD3A87B or (legacy_im is not None and f.sf_id in _IM_FIELDS)
+        if (f.sf_id not in SF_NAMES and f.sf_id not in known_extra_fields
+                and not legacy_ctc and not legacy_image_field and not (in_graphic and f.sf_id == 0xD3ABBB)):
             _render_issue(owner, "UNKNOWN_STRUCTURED_FIELD", f.offset,
                           f"Structured field 0x{f.sf_id:06X} is not recognized; its effect on display is unverified.")
         if f.flags:
@@ -1615,12 +1747,16 @@ def extract_pages(
                               f"A {kind} object was not completed; its content may be missing.")
             object_starts.clear()
             in_image = in_graphic = in_barcode = False
-        if f.sf_id in (0xD3A8FB, 0xD3A8BB, 0xD3A8EB) and object_starts:
+            legacy_im = None
+        if f.sf_id in (0xD3A8FB, 0xD3A8BB, 0xD3A8EB, 0xD3A87B) and object_starts:
             for kind, start in object_starts.items():
                 _render_issue(owner, "UNCLOSED_OBJECT", start,
                               f"A {kind} object was interrupted by another object.")
             object_starts.clear()
             in_image = in_graphic = in_barcode = False
+            legacy_im = None
+        if legacy_im is not None and (f.sf_id not in _IM_FIELDS or f.flags):
+            legacy_im_valid = False
         if f.sf_id == 0xD3A892:  # BOC opens an object container resource
             container = f.token_name
         elif f.sf_id == 0xD3A992:  # EOC
@@ -1646,19 +1782,58 @@ def extract_pages(
             if captures and captures[-1][-1] == "segment":
                 if segment_name and current is not None:
                     _estimate_font_sizes(current, fonts)
-                    page_segments[segment_name] = current
+                    page_segments[segment_name] = None if segment_name in page_segments else current
                 current, state, in_overlay, overlay_name, segment_name, _ = captures.pop()
         elif f.sf_id == 0xD3A9CE:  # ERS
             resource_name = None
+        elif f.sf_id == 0xD3A87B:  # BII starts a legacy IM raster
+            object_starts["legacy IM image"] = f.offset
+            legacy_im = {}
+            legacy_im_name = f.data
+            legacy_im_raster = bytearray()
+            legacy_im_valid = current is not None and not f.flags and len(f.data) in (0, 8)
+        elif legacy_im is not None and f.sf_id == 0xD3A97B:
+            object_starts.pop("legacy IM image", None)
+            image = None
+            if legacy_im_valid and (not f.data or f.data == legacy_im_name):
+                image = decode_im_image(legacy_im.get(0xD3A77B, b""), legacy_im.get(0xD3A67B, b""),
+                                        bytes(legacy_im_raster), page_units_per_inch=current.units_per_inch,
+                                        cell=legacy_im.get(0xD3AC7B))
+            if image is None:
+                _render_issue(owner, "IMAGE_NOT_RENDERED", f.offset,
+                              "The legacy IM image structure or raster could not be verified.")
+            else:
+                current.images.append(ImageRef(image.x, image.y, image.width, image.height,
+                                               "image/png", image.png, crisp=True))
+            legacy_im = None
+        elif legacy_im is not None and f.sf_id in _IM_FIELDS:
+            if f.sf_id == 0xD3EE7B:  # IRD can span multiple consecutive fields
+                if len(legacy_im_raster) + len(f.data) > (MAX_IM_PIXELS + 7) // 8:
+                    legacy_im_valid = False
+                elif legacy_im_valid:
+                    legacy_im_raster.extend(f.data)
+            elif (f.sf_id in legacy_im or legacy_im_raster
+                  or f.sf_id != (0xD3A77B, 0xD3A67B, 0xD3AC7B)[len(legacy_im)]):
+                legacy_im_valid = False
+            else:
+                legacy_im[f.sf_id] = f.data
         elif f.sf_id == 0xD3A8FB:  # BIM starts an image object capture
             object_starts["image"] = f.offset
             in_image = True
             image_ipd = bytearray()
             image_obd = image_obp = None
+            image_descriptor = image_mapping = None
+            image_had_ipd = False
             image_name = f.token_name
         elif f.sf_id == 0xD3A9FB and in_image:  # EIM completes it
             object_starts.pop("image", None)
             in_image = False
+            if not image_had_ipd and current is not None:
+                fill = _image_area_fill(image_obd, image_obp, image_descriptor, image_mapping,
+                                        current.units_per_inch)
+                if fill is not None:
+                    current.graphics.append(fill)
+                    continue
             decode_issues = []
             obj = _finish_image_object(bytes(image_ipd), image_obd, image_obp, issues=decode_issues)
             if obj is None:
@@ -1694,7 +1869,12 @@ def extract_pages(
         elif (in_image or in_barcode or in_graphic) and f.sf_id == 0xD3AC6B:  # OBP
             image_obp = f.data
         elif in_image and f.sf_id == 0xD3EEFB:  # IPD: IOCA segment bytes
+            image_had_ipd = True
             image_ipd += f.data
+        elif in_image and f.sf_id == 0xD3A6FB:  # IDD
+            image_descriptor = f.data
+        elif in_image and f.sf_id == 0xD3ABFB:  # MIO
+            image_mapping = f.data
         elif f.sf_id == 0xD3A8EB:  # BBC starts a bar code object
             object_starts["barcode"] = f.offset
             in_barcode = True
@@ -1740,7 +1920,15 @@ def extract_pages(
             in_graphic = True
             graphic_gdd = b""
             graphic_gads = []
+            graphic_mapping = 0
             image_obd = image_obp = None
+        elif in_graphic and f.sf_id == 0xD3ABBB:  # MGO: mapping option triplet
+            if (not graphic_mapping and len(f.data) == 5
+                    and f.data[:4] == b"\x00\x05\x03\x04" and f.data[4] in (0x10, 0x20)):
+                graphic_mapping = f.data[4]
+            else:
+                _render_issue(current, "GRAPHIC_MAPPING_UNVERIFIED", f.offset,
+                              "A graphics object has an unsupported or repeated mapping option.")
         elif in_graphic and f.sf_id == 0xD3A6BB:  # GDD: graphics descriptor
             graphic_gdd = f.data
         elif in_graphic and f.sf_id == 0xD3EEBB:  # GAD: drawing order stream
@@ -1750,21 +1938,40 @@ def extract_pages(
             in_graphic = False
             if current is not None:
                 goca_issues = []
-                goca = draw_goca(graphic_gdd, b"".join(graphic_gads), issues=goca_issues)
+                ox, oy = _parse_obp(image_obp) if image_obp else (0, 0)
+                obd = _parse_obd(image_obd) if image_obd else (None, 0, 0)
+                upi = current.units_per_inch
+                ow = _scale(obd[1], obd[0] or upi, upi)
+                oh = _scale(obd[2], obd[0] or upi, upi)
+                graphic_scale = 1.0
+                view_box = None
+                if graphic_mapping and ow > 0 and oh > 0:
+                    window = parse_gdd(graphic_gdd)
+                    if window is not None:
+                        gps_upi, left, right, bottom, top = window
+                        if graphic_mapping == 0x20 and right > left and top > bottom:
+                            # SVG's default xMidYMid meet implements Scale to Fit.
+                            graphic_scale = gps_upi / upi * min(ow / (right - left), oh / (top - bottom))
+                        elif (graphic_mapping == 0x10 and obd[0] and gps_upi > 0
+                              and _axis_aligned_object(image_obp)):
+                            # Axis-aligned Position and Trim with zero content offset.
+                            # Keep native GPS scale and clip at the object area.
+                            view_box = (0, 0, obd[1] * gps_upi / obd[0], obd[2] * gps_upi / obd[0])
+                if graphic_mapping == 0x10 and view_box is None:
+                    _render_issue(current, "GRAPHIC_MAPPING_UNVERIFIED", f.offset,
+                                  "The graphic's Position and Trim geometry could not be verified.")
+                goca = draw_goca(graphic_gdd, b"".join(graphic_gads), issues=goca_issues,
+                                 image_device_dpi=goca_device_dpi,
+                                 graphic_scale=(graphic_scale, graphic_scale))
                 for message in goca_issues:
                     _render_issue(current, "GOCA_PARTIAL", f.offset, message)
                 if goca is not None:
-                    ox, oy = _parse_obp(image_obp) if image_obp else (0, 0)
-                    obd = _parse_obd(image_obd) if image_obd else (None, 0, 0)
-                    upi = current.units_per_inch
-                    ow = _scale(obd[1], obd[0] or upi, upi)
-                    oh = _scale(obd[2], obd[0] or upi, upi)
-                    if (ow <= 0 or oh <= 0) and goca.units_per_inch > 0:
+                    if (ow <= 0 or oh <= 0) and goca.units_per_inch > 0 and not graphic_mapping:
                         ow = round(goca.gps_w * upi / goca.units_per_inch)
                         oh = round(goca.gps_h * upi / goca.units_per_inch)
                     if ow > 0 and oh > 0:
                         current.graphics.append(
-                            VectorGraphic(x=ox, y=oy, width=ow, height=oh, graphic=goca)
+                            VectorGraphic(x=ox, y=oy, width=ow, height=oh, graphic=goca, view_box=view_box)
                         )
                     else:
                         _render_issue(current, "GRAPHIC_NOT_RENDERED", f.offset,
@@ -1787,7 +1994,14 @@ def extract_pages(
             x = int.from_bytes(f.data[8:11], "big", signed=True)
             y = int.from_bytes(f.data[11:14], "big", signed=True)
             resource = page_segments.get(name)
-            if resource is not None:
+            if in_overlay and captures and captures[-1][-1] == "overlay":
+                # An overlay can reference a segment defined later in the
+                # resource group. Evaluate it when the overlay is invoked.
+                if len(current.deferred_segments) >= MAX_RUNS_PER_PAGE:
+                    current.truncated = True
+                else:
+                    current.deferred_segments.append((name, x, y, f.offset, _placement_positions(current)))
+            elif resource is not None:
                 _compose_page(current, resource, x, y)
             else:
                 _render_issue(current, "MISSING_PAGE_SEGMENT", f.offset,
@@ -1797,11 +2011,11 @@ def extract_pages(
         elif f.sf_id == 0xD3AFD8 and current is not None:  # IPO: place overlay
             if len(f.data) < 14:
                 _render_issue(current, "MALFORMED_INCLUDE", f.offset, "An Include Page Overlay field is truncated.")
-            elif _resolve_overlay(f.data, overlays, mpo_map) is None:
+            elif _resolve_overlay(f.data, overlays, mpo_map, overlay_aliases) is None:
                 _render_issue(current, "MISSING_OVERLAY", f.offset,
                               "An included overlay has no supported embedded definition.")
             if len(f.data) >= 14:
-                _include_overlay(current, overlays, mpo_map, f.data)
+                _include_overlay(current, overlays, mpo_map, f.data, overlay_aliases, page_segments)
         elif f.sf_id == 0xD3A8DF:  # BMO: capture an overlay like a page
             captures.append((current, state, in_overlay, overlay_name, segment_name, "overlay"))
             current = Page()
@@ -1813,12 +2027,17 @@ def extract_pages(
             state = _TextState(fonts, codepage, font_codepages, embedded_text_fonts,
                                embed_small_fonts, coded_raster_fonts, inline_fonts, preview_inline_fonts)
             in_overlay = True
-            overlay_name = (f.token_name or "").strip() or resource_name
+            inner = f.token_name or ""
+            overlay_name = (resource_name or inner, inner)
         elif f.sf_id == 0xD3A9DF:  # EMO: store the captured overlay by name
             if current is not None and in_overlay:
                 _estimate_font_sizes(current, fonts)
                 if overlay_name:
-                    overlays[overlay_name] = current
+                    outer, inner = overlay_name
+                    if outer:
+                        overlays[outer] = None if outer in overlays else current
+                    if inner and inner != outer:
+                        overlay_aliases[inner] = None if inner in overlay_aliases else current
             if captures and captures[-1][-1] == "overlay":
                 current, state, in_overlay, overlay_name, segment_name, _ = captures.pop()
             else:
@@ -1838,12 +2057,16 @@ def extract_pages(
             fonts.update(parse_mdr_fonts(f.data))
         elif f.sf_id in (0xD3AB8A, 0xD3B18A):  # MCF labels coded fonts
             fmt1 = f.sf_id == 0xD3B18A
-            coded_names = mcf1_coded_font_names(f.data) if fmt1 else {}
+            mcf2 = _mcf2_coded_fonts(f.data) if not fmt1 else {}
+            coded_names = mcf1_coded_font_names(f.data) if fmt1 else {lid: font.name for lid, font in mcf2.items()}
             mappings = mcf_font_resources(f.data, format1=fmt1)
             for lid in mappings:
                 coded_raster_fonts.pop(lid, None)
                 embedded_text_fonts.pop(lid, None)
                 font_codepages.pop(lid, None)
+                if lid in named_mcf_fonts:
+                    fonts.pop(lid, None)
+                    named_mcf_fonts.remove(lid)
             for local_id, cp in parse_mcf_codepages(f.data, format1=fmt1).items():
                 if cp.codec:
                     font_codepages[local_id] = cp.codec
@@ -1851,6 +2074,11 @@ def extract_pages(
             # so the run can be drawn in the file's own raster glyphs.
             for lid, (cp_name, cs_name) in mappings.items():
                 coded_name = coded_names.get(lid)
+                attributes = mcf2.get(lid)
+                if attributes and coded_name and not cp_name and not cs_name:
+                    named_sections = coded_objects.get(coded_name, {})
+                    if 0 in named_sections:
+                        cp_name, cs_name = named_sections[0]
                 if coded_name and not cp_name and not cs_name:
                     # Some jobs reference the X1 variant but package the
                     # X0 resource with the same stem. Prefer the exact name.
@@ -1917,7 +2145,21 @@ def extract_pages(
                 # The external char-set name also encodes its point size, the
                 # only size signal when the file embeds no font and has no MDR.
                 size_pt = _coded_font_point_size(cs_name or "")
-                if sub and lid not in fonts:
+                if attributes:
+                    named_mcf_fonts.add(lid)
+                    family, weight = sub or ("Arial", "normal")
+                    declared = 0 < attributes.height <= 32767
+                    ratio = (attributes.horizontal / attributes.height
+                             if declared and 0 < attributes.horizontal <= 32767 else 1.0)
+                    fonts[lid] = FontInfo(
+                        family=family, weight=weight,
+                        size_pt=attributes.height / 20 if declared else size_pt,
+                        utf16_text=attributes.utf16,
+                        character_rotation=attributes.character_rotation,
+                        mcf_size_declared=declared, mcf_horizontal_ratio=ratio,
+                        cid_face=char_set_cid_faces.get(cs_name or "") if attributes.utf16 else None,
+                    )
+                elif sub and lid not in fonts:
                     fonts[lid] = FontInfo(
                         family=sub[0], weight=sub[1], size_pt=size_pt)
                 elif lid not in fonts and lid not in embedded_text_fonts:
@@ -1929,15 +2171,15 @@ def extract_pages(
                 # not via the file's own embedded glyphs) so the viewer can
                 # explain the approximation. Skip ids drawn in real glyphs.
                 info = fonts.get(lid)
-                if info is not None and lid not in embedded_text_fonts:
+                if info is not None and (lid not in embedded_text_fonts or info.utf16_text):
                     label = _typeface_label(cs_name or "", char_set_typefaces)
                     fam = _FAMILY_LABEL.get(info.family, info.family)
                     cs_embedded = bool(
                         char_set_glyphs.get(cs_name or "")
                         or char_set_outlines.get(cs_name or "")
                     )
-                    disp = (cs_name or "").strip() or "?"
-                    if cs_embedded:
+                    disp = (cs_name or coded_name or "").strip() or "?"
+                    if cs_embedded or cs_name in char_set_typefaces:
                         msg = (
                             f"Drawn in substitute font {fam}"
                             + (f" for {label}" if label else "")
@@ -2014,11 +2256,13 @@ def extract_pages(
         # viewers open a bare overlay. An overlay merely defined-but-unused
         # inside a real document (which has a BDT) is left alone.
         for overlay in overlays.values():
-            if overlay.texts or overlay.rules or overlay.images or overlay.graphics:
+            if overlay is not None:
+                _attach_overlay_segments(overlay, page_segments)
+            if overlay is not None and (overlay.texts or overlay.rules or overlay.images or overlay.graphics):
                 pages.append(overlay)
     if not pages and page_segments and not any(f.sf_id == 0xD3A8A8 for f in fields):
         pages.extend(resource for resource in page_segments.values()
-                     if resource.texts or resource.images or resource.rules or resource.graphics)
+                     if resource is not None and (resource.texts or resource.images or resource.rules or resource.graphics))
     if not pages and loose_images:
         # Standalone object / resource-only files have no pages to
         # place these on; show each image object at its own extent.
@@ -2072,7 +2316,8 @@ def _parse_mpo(data: bytes) -> Dict[int, str]:
 
 
 def _resolve_overlay(
-    ref: bytes, overlays: Dict[str, Page], mpo_map: Dict[int, str]
+    ref: bytes, overlays: Dict[str, Optional[Page]], mpo_map: Dict[int, str],
+    aliases: Dict[str, Optional[Page]],
 ) -> Optional[Page]:
     """Find the overlay an IPO references, by name or by MPO local id.
 
@@ -2087,18 +2332,20 @@ def _resolve_overlay(
         name = ref[:8].decode("cp500").strip()
     except UnicodeDecodeError:
         name = ""
-    if name and name in overlays:
-        return overlays[name]
+    if name and (name in overlays or name in aliases):
+        return overlays.get(name, aliases.get(name))
     nonblank = [b for b in ref[:8] if b not in (0x00, 0x40)]  # 0x40 = EBCDIC SP
     if len(nonblank) == 1:
         mapped = mpo_map.get(nonblank[0])
-        if mapped and mapped in overlays:
-            return overlays[mapped]
+        if mapped:
+            return overlays.get(mapped, aliases.get(mapped))
     return None
 
 
 def _include_overlay(
-    page: Page, overlays: Dict[str, Page], mpo_map: Dict[int, str], ipo: bytes
+    page: Page, overlays: Dict[str, Optional[Page]], mpo_map: Dict[int, str], ipo: bytes,
+    aliases: Dict[str, Optional[Page]],
+    page_segments: Dict[str, Optional[Page]],
 ) -> None:
     """Composite a page overlay onto a page (IPO field).
 
@@ -2106,15 +2353,45 @@ def _include_overlay(
     id) then signed 3-byte X and Y offsets, in the including page's L-units.
     The overlay's text, rules, images and graphics are copied in, shifted by
     the offset and scaled if the overlay declared a different resolution.
-    Overlay content is appended before the page's own body (IPO precedes it),
-    so it renders underneath like a form or letterhead.
+    Keep the placement separate from the page objects before and after it
+    so an early form or watermark cannot paint over later page content.
     """
-    overlay = _resolve_overlay(ipo, overlays, mpo_map)
+    overlay = _resolve_overlay(ipo, overlays, mpo_map, aliases)
     if overlay is None:
         return
+    _attach_overlay_segments(overlay, page_segments)
     ox = int.from_bytes(ipo[8:11], "big", signed=True) if len(ipo) >= 11 else 0
     oy = int.from_bytes(ipo[11:14], "big", signed=True) if len(ipo) >= 14 else 0
+    before = page.paint_position()
     _compose_page(page, overlay, ox, oy)
+    after = page.paint_position()
+    if before != after:
+        page.overlay_boundaries.extend((before, after))
+
+
+_PLACEMENT_LISTS = ("texts", "text_layer", "rules", "images", "graphics")
+
+
+def _placement_positions(page: Page) -> Tuple[int, ...]:
+    return tuple(len(getattr(page, field)) for field in _PLACEMENT_LISTS)
+
+
+def _attach_overlay_segments(overlay: Page, segments: Dict[str, Optional[Page]]) -> None:
+    # Reverse insertion leaves all saved positions valid and preserves the
+    # order of adjacent includes. Each captured overlay is resolved once.
+    for name, x, y, offset, positions in reversed(overlay.deferred_segments):
+        segment = segments.get(name)
+        if segment is None:
+            _render_issue(overlay, "MISSING_PAGE_SEGMENT", offset,
+                          "An included page segment has no supported embedded definition.")
+            continue
+        before_append = _placement_positions(overlay)
+        _compose_page(overlay, segment, x, y)
+        for name, position, appended_at in zip(_PLACEMENT_LISTS, positions, before_append, strict=True):
+            values = getattr(overlay, name)
+            if len(values) > appended_at and position < appended_at:
+                values[position:] = values[appended_at:] + values[position:appended_at]
+    overlay.deferred_segments.clear()
 
 
 def _compose_page(page: Page, overlay: Page, ox: int, oy: int) -> None:

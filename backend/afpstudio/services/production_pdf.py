@@ -2,7 +2,11 @@
 from math import isfinite
 
 from afpstudio.engineering.inline_fonts import InlineFonts
-from afpstudio.engineering.pdf_export import PdfExportError, export_pdf
+from afpstudio.engineering.pdf_export import (
+    STANDALONE_PDF_DPI,
+    PdfExportError,
+    export_pdf,
+)
 from afpstudio.preflight.media import (
     IMM,
     KWD_MEDIA_DESTINATION_SELECTOR_HIGH,
@@ -119,12 +123,13 @@ def render_pdf(document, target, plan, max_bytes, context):
         if resources is None:
             document.check_sources()
             inline_fonts = InlineFonts(document.path, document.index, context.check_cancelled)
-            resources = PageResourceCache(document.path, document.index, inline_fonts=inline_fonts)
+            resources = PageResourceCache(document.path, document.index, inline_fonts=inline_fonts,
+                                          goca_device_dpi=STANDALONE_PDF_DPI)
             context.check_cancelled()
         return document.page_svg(page, resources=resources)
 
     return export_pdf(
-        document, target, dpi=300, check_cancelled=context.check_cancelled,
+        document, target, dpi=STANDALONE_PDF_DPI, check_cancelled=context.check_cancelled,
         progress=lambda fraction: context.progress(fraction, f"Rendering PDF · {round(fraction * document.page_count):,} / "
                                                    f"{document.page_count:,} source pages"),
         strict=True, blanks_after=blanks_after, max_bytes=max_bytes, standalone=plan is None,

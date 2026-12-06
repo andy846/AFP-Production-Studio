@@ -26,7 +26,10 @@ where xlwind/ytwind are the GPS window origin returned by parse_gdd().
 Reference: GOCA Reference, AFPC-0008-03 (docs/specs/afp-goca-reference-03.pdf).
 """
 
+import base64
+import io
 import logging
+import math
 import struct
 from dataclasses import dataclass, field
 from typing import Iterator, List, Optional, Tuple
@@ -93,7 +96,7 @@ def _order_format(code: int) -> str:
 # Drawing-order iterator
 # ---------------------------------------------------------------------------
 
-def iter_orders(data: bytes, *, issues=None) -> Iterator[Tuple[int, bytes]]:
+def iter_orders(data: bytes, *, issues=None, _begin_segment=None) -> Iterator[Tuple[int, bytes]]:
     """Yield ``(order_code, params)`` from concatenated GAD data bytes.
 
     The GAD byte stream contains one or more Begin Segment commands
@@ -130,6 +133,13 @@ def iter_orders(data: bytes, *, issues=None) -> Iterator[Tuple[int, bytes]]:
         if unchained:
             pos = seg_end
             continue
+        append_flag = flag2 & 0x06
+        if append_flag in (0x02, 0x04):
+            report("A GOCA segment uses a reserved append flag.")
+            pos = seg_end
+            continue
+        if _begin_segment is not None:
+            _begin_segment(append_flag == 0x06)
 
         while pos < seg_end:
             oc = data[pos]
@@ -177,15 +187,8 @@ def iter_orders(data: bytes, *, issues=None) -> Iterator[Tuple[int, bytes]]:
 # GDD (Graphics Data Descriptor) parser
 # ---------------------------------------------------------------------------
 
-def parse_gdd(data: bytes) -> Optional[Tuple[float, int, int, int, int]]:
-    """Parse GDD field data → ``(gps_upi, xlwind, xrwind, ybwind, ytwind)``.
-
-    The GDD body is a sequence of self-identifying parameters
-    (code u8 + length u8 + data).  We look for the mandatory Window
-    Specification (0xF6) which gives the GPS coordinate system.
-
-    Returns ``None`` if no Window Specification is found.
-    """
+def _window_specification(data: bytes) -> Optional[bytes]:
+    """Find the bounded Window Specification parameter (0xF6)."""
     pos = 0
     while pos + 2 <= len(data):
         code = data[pos]
@@ -194,21 +197,40 @@ def parse_gdd(data: bytes) -> Optional[Tuple[float, int, int, int, int]]:
         if end > len(data):
             break
         if code == 0xF6 and length >= 18:
-            p = data[pos + 2 :]  # parameter bytes (after code + length)
-            # p[0]: FLAGS, p[1]: RES3, p[2]: CFORMAT
-            ubase = p[3]   # 0 = ten inches, 1 = ten centimetres
-            xresol = struct.unpack_from(">H", p, 4)[0]
-            # GPS units per inch
-            if ubase == 0:
-                gps_upi = xresol / 10.0
-            else:
-                gps_upi = xresol * 0.254  # units/10cm → units/inch
-            xlwind = struct.unpack_from(">h", p, 10)[0]
-            xrwind = struct.unpack_from(">h", p, 12)[0]
-            ybwind = struct.unpack_from(">h", p, 14)[0]
-            ytwind = struct.unpack_from(">h", p, 16)[0]
-            return gps_upi, xlwind, xrwind, ybwind, ytwind
+            return data[pos + 2 : end]
         pos = end
+    return None
+
+
+def _units_per_inch(window: bytes, units: int) -> float:
+    return units / 10.0 if window[3] == 0 else units * 0.254
+
+
+def _window_geometry(window: bytes) -> Tuple[float, int, int, int, int]:
+    units = struct.unpack_from(">H", window, 4)[0]
+    gps_upi = _units_per_inch(window, units)
+    xlwind, xrwind, ybwind, ytwind = struct.unpack_from(">hhhh", window, 10)
+    return gps_upi, xlwind, xrwind, ybwind, ytwind
+
+
+def parse_gdd(data: bytes) -> Optional[Tuple[float, int, int, int, int]]:
+    """Read the GPS unit scale and bounds from a GDD Window Specification."""
+    window = _window_specification(data)
+    return _window_geometry(window) if window is not None else None
+
+
+def _image_resolution(window: bytes, device_dpi: Optional[float]) -> Optional[Tuple[float, float]]:
+    """Resolve GOCA source image pels to a physical density (AFPC-0008-03 §9)."""
+    if window[2] or window[3] not in (0, 1) or window[4:6] != window[6:8]:
+        return None
+    flags = window[0]
+    if flags & 0x10:  # IMGRES, symmetric source density
+        resolution = _units_per_inch(window, struct.unpack_from(">H", window, 8)[0])
+        return (resolution, resolution) if resolution > 0 else None
+    if flags & 0x08:  # IMGNS, asymmetric source density
+        return 120.0, 144.0
+    if device_dpi is not None and math.isfinite(device_dpi) and device_dpi > 0:
+        return device_dpi, device_dpi
     return None
 
 
@@ -228,8 +250,10 @@ def _gsecol_to_css(two_bytes: int) -> str:
 
 def _gspcol_to_css(params: bytes) -> str:
     """GSPCOL process colour → CSS colour (RGB and CMYK only)."""
-    # params: reserved(1) color_space(1) nBitsR(1) nBitsG(1) nBitsB(1)
-    #          nBitsA(1) color_value(...)
+    # Current GOCA inserts four reserved bytes before the component widths.
+    # Retain the established preview for the compact form in older inputs.
+    if len(params) in (13, 14) and params[2:6] == bytes(4):
+        params = params[:2] + params[6:]
     if len(params) < 6:
         return _DEFAULT_COLOR
     color_space = params[1]
@@ -301,6 +325,8 @@ class GocaContext:
     ytwind: int = 0
     state: _State = field(default_factory=_State)
     out: List[str] = field(default_factory=list)
+    image: Optional["_Image"] = None
+    image_pixels: int = 0
 
 
 def _sx(ctx: GocaContext, gx: float) -> float:
@@ -327,6 +353,84 @@ def _fill_style(st: _State) -> str:
     if 0x01 <= st.pattern_sym <= 0x08:
         return st.color  # TODO: proper hatching
     return "none"
+
+
+_MAX_IMAGE_PIXELS = 16_000_000
+_IMAGE_ORDERS = {0x91, 0xD1, 0x92, 0x93}
+
+
+@dataclass
+class _Image:
+    x: float
+    y: float
+    width: int
+    height: int
+    rows: bytearray = field(default_factory=bytearray)
+
+    @property
+    def row_bytes(self) -> int:
+        return (self.width + 7) // 8
+
+    def add_row(self, row: bytes) -> None:
+        if len(row) != self.row_bytes or len(self.rows) >= self.row_bytes * self.height:
+            raise ValueError("GOCA image scan line has an invalid length or count.")
+        self.rows.extend(row)
+
+    def png(self, color: str) -> str:
+        from PIL import Image
+
+        # GOCA packs the leftmost foreground pel into the high bit.
+        # PNG palette index 0 remains transparent so the background survives.
+        with Image.frombytes("P", (self.width, self.height), bytes(self.rows), "raw", "P;1") as bitmap:
+            bitmap.putpalette(bytes(3) + bytes.fromhex(color[1:]))
+            buffer = io.BytesIO()
+            bitmap.save(buffer, format="PNG", transparency=0, bits=1)
+        return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _start_image(ctx: GocaContext, code: int, params: bytes) -> None:
+    at_given = code == 0xD1
+    expected = 10 if at_given else 6
+    if len(params) != expected or params[-6:-4] != bytes(2):
+        raise ValueError("GOCA image has an unsupported format or invalid header.")
+    width, height = struct.unpack_from(">HH", params, expected - 4)
+    pixels = width * height
+    if not 0 < width <= 2040 or not height or pixels > _MAX_IMAGE_PIXELS - ctx.image_pixels:
+        raise ValueError("GOCA image exceeds the raster dimensions or pixel budget.")
+    if at_given:
+        ctx.state.cx, ctx.state.cy = struct.unpack_from(">hh", params)
+    ctx.image = _Image(ctx.state.cx, ctx.state.cy, width, height)
+
+
+def _finish_image(ctx: GocaContext, params: bytes, pel_scale: Optional[Tuple[float, float]]) -> None:
+    image = ctx.image
+    if image is None or params or len(image.rows) != image.row_bytes * image.height:
+        raise ValueError("GOCA image end marker or scan-line count is invalid.")
+    if pel_scale is None:
+        raise ValueError("GOCA image resolution could not be determined.")
+    x, y = _sx(ctx, image.x), _sy(ctx, image.y)
+    width = image.width * pel_scale[0]
+    height = image.height * pel_scale[1]
+    encoded = image.png(ctx.state.color)
+    ctx.out.append(
+        f'<image x="{x:.8g}" y="{y:.8g}" width="{width:.8g}" height="{height:.8g}" '
+        f'preserveAspectRatio="none" image-rendering="pixelated" href="data:image/png;base64,{encoded}"/>'
+    )
+    ctx.image_pixels += image.width * image.height
+    ctx.image = None
+
+
+def _handle_image_order(ctx, code, params, pel_scale):
+    if ctx.image is None:
+        if code not in (0x91, 0xD1):
+            raise ValueError("GOCA image data or end marker has no matching begin order.")
+        _start_image(ctx, code, params)
+    elif code == 0x92:
+        ctx.image.add_row(params)
+    elif code == 0x93:
+        _finish_image(ctx, params, pel_scale)
+    elif code not in (0x00, 0x01, 0x71):
+        raise ValueError("GOCA image has an unexpected drawing order between begin and end.")
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +727,6 @@ def _handle_gparc(ctx: GocaContext, params: bytes, at_given: bool) -> None:
         mh, mfr = params[8], params[9]
         start_raw = struct.unpack_from(">I", params, 10)[0]  # unsigned 32-bit
         sweep_raw = struct.unpack_from(">I", params, 14)[0]
-        off = 0
     else:
         if len(params) < 14:
             return
@@ -632,7 +735,6 @@ def _handle_gparc(ctx: GocaContext, params: bytes, at_given: bool) -> None:
         mh, mfr = params[4], params[5]
         start_raw = struct.unpack_from(">I", params, 6)[0]
         sweep_raw = struct.unpack_from(">I", params, 10)[0]
-        off = 0
 
     multiplier = mh + mfr / 256.0
     if multiplier < 1e-6:
@@ -700,7 +802,6 @@ def _handle_gcbez(ctx: GocaContext, params: bytes, at_given: bool) -> None:
         pairs = [(struct.unpack_from(">h", params, i)[0],
                   struct.unpack_from(">h", params, i + 2)[0])
                  for i in range(4, len(params) - 3, 4)]
-        base_off = 4
     else:
         # params: sets of 3 points (cp1, cp2, end)
         if len(params) < 12:
@@ -709,7 +810,6 @@ def _handle_gcbez(ctx: GocaContext, params: bytes, at_given: bool) -> None:
         pairs = [(struct.unpack_from(">h", params, i)[0],
                   struct.unpack_from(">h", params, i + 2)[0])
                  for i in range(0, len(params) - 3, 4)]
-        base_off = 0
 
     if len(pairs) < 3:
         return
@@ -775,7 +875,11 @@ class GocaGraphic:
     units_per_inch: float = 0
 
 
-def draw_goca(gdd_data: bytes, gad_data: bytes, *, issues=None) -> Optional[GocaGraphic]:
+def draw_goca(
+    gdd_data: bytes, gad_data: bytes, *, issues=None,
+    image_device_dpi: Optional[float] = None,
+    graphic_scale: Tuple[float, float] = (1.0, 1.0),
+) -> Optional[GocaGraphic]:
     """Decode a GOCA object → SVG fragment.
 
     ``gdd_data`` is the raw bytes of the GDD structured field.
@@ -783,12 +887,18 @@ def draw_goca(gdd_data: bytes, gad_data: bytes, *, issues=None) -> Optional[Goca
 
     Returns ``None`` if the GDD has no Window Specification or the GAD
     is empty.
+
+    ``image_device_dpi`` is the presentation device resolution used for
+    images whose GDD does not specify source pels per inch. ``graphic_scale``
+    is the physical enlargement applied by the MGO mapping in each axis.
+    GOCA scale-to-fit and scale-to-fill grow the vector space but preserve
+    the physical size of the raster images within it.
     """
-    gdd = parse_gdd(gdd_data)
-    if gdd is None:
+    window = _window_specification(gdd_data)
+    if window is None:
         logger.debug("GOCA: no Window Specification in GDD, skipping")
         return None
-    gps_upi, xlwind, xrwind, ybwind, ytwind = gdd
+    gps_upi, xlwind, xrwind, ybwind, ytwind = _window_geometry(window)
     gps_w = xrwind - xlwind
     gps_h = ytwind - ybwind
     if gps_w <= 0 or gps_h <= 0:
@@ -796,12 +906,44 @@ def draw_goca(gdd_data: bytes, gad_data: bytes, *, issues=None) -> Optional[Goca
         return None
 
     ctx = GocaContext(xlwind=xlwind, ytwind=ytwind)
-    skipped = {0x0C, 0x0D, 0x20, 0x29, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C,
+    resolution = _image_resolution(window, image_device_dpi)
+    pel_scale = None
+    if resolution is not None and gps_upi > 0 and all(math.isfinite(s) and s > 0 for s in graphic_scale):
+        pel_scale = tuple(gps_upi / (dpi * scale) for dpi, scale in zip(resolution, graphic_scale))
+
+    def report(message):
+        if issues is not None and len(issues) < 128 and message not in issues:
+            issues.append(message)
+
+    def begin_segment(appended):
+        if appended:
+            return
+        if ctx.image is not None:
+            report("GOCA image was not closed before the next segment began.")
+            ctx.image = None
+        ctx.state = _State()
+
+    skipped = {0x20, 0x29, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C,
                0x33, 0x34, 0x35, 0x43, 0x82, 0xC2, 0x83, 0xC3,
-               0x91, 0xD1, 0x92, 0x93, 0xA0, 0xDE, 0xDF, 0xFEDC, 0xFEDD}
+               0xA0, 0xDE, 0xDF, 0xFEDC, 0xFEDD}
     reported = set()
 
-    for code, params in iter_orders(gad_data, issues=issues):
+    for code, params in iter_orders(gad_data, issues=issues, _begin_segment=begin_segment):
+        if code in _IMAGE_ORDERS or ctx.image is not None:
+            try:
+                _handle_image_order(ctx, code, params, pel_scale)
+            except ValueError as exc:
+                report(str(exc))
+                ctx.image = None
+            except (ImportError, OSError):
+                report("GOCA image PNG could not be encoded.")
+                ctx.image = None
+            continue
+        if code in (0x0C, 0x0D):
+            supported = (b"\x00", b"\x02") if code == 0x0C else (b"\x00", b"\x05")
+            if params not in supported:
+                report(f"GOCA drawing order 0x{code:04X} has an unsupported mix mode.")
+            continue
         if code in skipped and code not in reported and issues is not None:
             reported.add(code)
             issues.append(f"GOCA drawing order 0x{code:04X} is not fully supported.")
@@ -814,6 +956,8 @@ def draw_goca(gdd_data: bytes, gad_data: bytes, *, issues=None) -> Optional[Goca
                 issues.append(f"GOCA drawing order 0x{code:04X} could not be decoded.")
             logger.debug("GOCA: error in order 0x%02X", code, exc_info=True)
 
+    if ctx.image is not None:
+        report("GOCA image is missing an end marker.")
     svg = "".join(ctx.out)
     if not svg:
         return None
@@ -832,10 +976,6 @@ def _dispatch(ctx: GocaContext, code: int, params: bytes) -> None:  # noqa: C901
         _handle_gsps(ctx, params)
     elif code == 0x0A:        # GSCOL Set Color
         _handle_gscol(ctx, params)
-    elif code == 0x0C:        # GSMX Set Mix (no-op for viewer)
-        pass
-    elif code == 0x0D:        # GSBMX Set Background Mix (no-op)
-        pass
     elif code == 0x11:        # GSFLW Set Fractional Line Width
         _handle_gsflw(ctx, params)
     elif code == 0x18:        # GSLT Set Line Type
@@ -880,8 +1020,6 @@ def _dispatch(ctx: GocaContext, code: int, params: bytes) -> None:  # noqa: C901
         _handle_gcline_at(ctx, params)
     elif code == 0x87:                 # GCFARC Full Arc at Current Position
         _handle_gfarc(ctx, params, at_given=False)
-    elif code in (0x91, 0xD1, 0x92, 0x93):  # GCBIMG/GBIMG/GIMD/GEIMG (skip)
-        pass
     elif code == 0xA0:                 # GSPRP (no-op)
         pass
     elif code == 0xA1:                 # GCRLINE Relative Line at Current Position
