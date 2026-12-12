@@ -24,7 +24,13 @@ def layout_for(document, context):
         for entry in analysis.invokes
     ):
         return None, "Medium Map is repeated, switched or uses unsupported placement."
-    first = report.pages[0]
+    return layout_for_pages(document, report.pages, context)
+
+
+def layout_for_pages(document, pages, context, *, copy_ranges=False):
+    """Validate one run whose boundaries and IMM placement were checked by the caller."""
+    analysis = document.analysis
+    first = pages[0]
     request = first.requested
     name = first.medium_map
     definition = None
@@ -43,11 +49,13 @@ def layout_for(document, context):
     if (analysis.has_special_sheet_controls or position_source.has_special_sheet_controls
             or positions != [True]):
         return None, "The page placement is outside the supported default 1-up layout."
-    mode = _copy_mode(definition)
+    mode = _copy_mode(definition, copy_ranges=copy_ranges)
+    if mode is None and copy_ranges:
+        return None, "Check copy ranges, paired sides and medium controls. Only consecutive, uniform copies are supported."
     if mode is None:
         return None, "Copy subgroups or special medium controls cannot be verified for one copy."
     dimensions = request.medium_width_mm, request.medium_height_mm
-    for index, sheet_page in enumerate(report.pages):
+    for index, sheet_page in enumerate(pages):
         if index % 256 == 0:
             context.check_cancelled()
         current = sheet_page.requested
@@ -66,12 +74,13 @@ def layout_for(document, context):
     return mode, None
 
 
-def _copy_mode(definition):
+def _copy_mode(definition, *, copy_ranges=False):
     count_fields = definition.call_tray_copy_fields
     if len(count_fields) != 1 or not count_fields[0][2]:
         return None
     groups = count_fields[0][1]
-    if len(groups) not in (1, 2) or any((group.starting_copy, group.ending_copy) != (1, 1) for group in groups):
+    if not groups or (not copy_ranges and any(
+            (group.starting_copy, group.ending_copy) != (1, 1) for group in groups)):
         return None
     permitted = {KWD_DUPLEX_CONTROL, KWD_MEDIA_SOURCE_SELECTOR, KWD_MEDIA_SOURCE_SELECTOR_FORMAT,
                  KWD_MEDIA_TYPE_LOCAL_ID_HIGH, KWD_MEDIA_TYPE_LOCAL_ID_LOW, KWD_MEDIA_DESTINATION_SELECTOR_HIGH,
@@ -90,8 +99,20 @@ def _copy_mode(definition):
             return None
         control = modification.duplex_control
         modes.append(DUPLEX_CONTROL_NAMES.get(1 if control is None else control))
-    if modes == ["simplex"]:
-        return "simplex"
-    if len(modes) == 2 and modes[0] == modes[1] and modes[0] in ("duplex-long-edge", "duplex-short-edge"):
-        return modes[0]
-    return None
+    mode = modes[0]
+    if mode not in ("simplex", "duplex-long-edge", "duplex-short-edge") or len(set(modes)) != 1:
+        return None
+    stride = 1 if mode == "simplex" else 2
+    if len(groups) % stride:
+        return None
+    next_copy = 1
+    for pos in range(0, len(groups), stride):
+        front = groups[pos]
+        if front.starting_copy != next_copy or front.ending_copy < next_copy:
+            return None
+        if stride == 2:
+            back = groups[pos + 1]
+            if (back.starting_copy, back.ending_copy) != (next_copy, front.ending_copy):
+                return None
+        next_copy = front.ending_copy + 1
+    return mode

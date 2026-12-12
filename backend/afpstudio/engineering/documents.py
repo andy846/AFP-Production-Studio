@@ -4,14 +4,14 @@ Resource renaming and inherited print-file state cannot yet be proven, so
 those jobs are refused rather than emitted with broken references.
 """
 import hashlib
-from bisect import bisect_left
 import os
-from pathlib import Path
 import tempfile
+from bisect import bisect_left
+from pathlib import Path
 
 from afpstudio.document_model.structure import build_structure_index
 from afpstudio.preflight.media import analyse_media
-from afpstudio.security.paths import safe_output_path, PathError, publish_temporary
+from afpstudio.security.paths import PathError, publish_temporary, safe_output_path
 from afpstudio.viewer.index import BMM, IMM, build_index
 from afpstudio.viewer.resources import resource_dependencies
 
@@ -26,8 +26,7 @@ SAFE_FIELDS = {0xD3A8A8, 0xD3A9A8, 0xD3A8AD, 0xD3A9AD, 0xD3A8AF, 0xD3A9AF,
     0xD3A89B, 0xD3A99B, 0xD3A69B, 0xD3A090, 0xD3EEEE}
 
 
-def combine_documents(documents, target, *, document_numbers=None, overwrite=False,
-                      check_cancelled=None, publisher=None):
+def document_parts(documents, document_numbers=None, *, check_cancelled=None):
     check = check_cancelled or (lambda: None)
     if not isinstance(documents, list) or not 1 <= len(documents) <= 20:
         raise DocumentOperationError("Select 1-20 source sessions.")
@@ -35,7 +34,6 @@ def combine_documents(documents, target, *, document_numbers=None, overwrite=Fal
         or not document_numbers or any(type(n) is not int or n < 1 for n in document_numbers)
         or len(set(document_numbers)) != len(document_numbers)):
         raise DocumentOperationError("Extraction requires distinct one-based document numbers from one source.")
-    target = Path(target)
     parts = []
     for document in documents:
         check()
@@ -43,12 +41,18 @@ def combine_documents(documents, target, *, document_numbers=None, overwrite=Fal
         index = document.index
         if index.input_format != "standard" or index.truncated or not document.parse_complete:
             raise DocumentOperationError("Merge/extract supports completely indexed standard AFP only.")
-        if any(sf_id not in SAFE_FIELDS or index.flags[i] for i, sf_id in enumerate(index.sf_ids)):
-            raise DocumentOperationError("Fields affecting closure are unsupported; use byte-identical copy instead.")
-        graph = resource_dependencies(index, document.path)
+        for i, sf_id in enumerate(index.sf_ids):
+            if i % 256 == 0:
+                check()
+            if sf_id not in SAFE_FIELDS or index.flags[i]:
+                raise DocumentOperationError(
+                    f"Unsupported AFP field 0x{sf_id:06X} at byte {index.offsets[i]}. "
+                    "Document extraction cannot verify its scope."
+                )
+        graph = resource_dependencies(index, document.path, check_cancelled=check)
         if graph["definitions"] or graph["references"] or graph["warnings"]:
             raise DocumentOperationError("Resource scope cannot be proven; resource-bearing jobs require a fuller closure engine.")
-        structure = build_structure_index(document.path, index)
+        structure = build_structure_index(document.path, index, check_cancelled=check)
         if not structure["complete"] or not structure["documents"]:
             raise DocumentOperationError("Document/group brackets are incomplete.")
         lengths = {int(index.offsets[i]): int(index.lengths[i]) for i in range(index.field_count)}
@@ -65,11 +69,6 @@ def combine_documents(documents, target, *, document_numbers=None, overwrite=Fal
             if max(document_numbers) > len(brackets):
                 raise DocumentOperationError("No such document number.")
             selected = [brackets[n - 1] for n in document_numbers]
-        try:
-            for source in document.source_signatures:
-                target = safe_output_path(target, [target.parent.resolve()], source=source)
-        except PathError as exc:
-            raise DocumentOperationError(str(exc)) from exc
         for item in selected:
             start, end = item["offset"], item["end_offset"] + lengths[item["end_offset"]]
             fields = range(bisect_left(index.offsets, start), bisect_left(index.offsets, end))
@@ -79,6 +78,20 @@ def combine_documents(documents, target, *, document_numbers=None, overwrite=Fal
             parts.append((document, start, end))
     if len(parts) > 500:
         raise DocumentOperationError("This operation supports at most 500 complete documents.")
+    return parts
+
+
+def combine_documents(documents, target, *, document_numbers=None, overwrite=False,
+                      check_cancelled=None, publisher=None):
+    check = check_cancelled or (lambda: None)
+    parts = document_parts(documents, document_numbers, check_cancelled=check)
+    target = Path(target)
+    try:
+        for document in documents:
+            for source in document.source_signatures:
+                target = safe_output_path(target, [target.parent.resolve()], source=source)
+    except PathError as exc:
+        raise DocumentOperationError(str(exc)) from exc
     if target.exists() and not overwrite:
         raise DocumentOperationError("Output exists; explicit replacement confirmation is required.")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -107,7 +120,7 @@ def combine_documents(documents, target, *, document_numbers=None, overwrite=Fal
             os.fsync(output.fileno())
         parsed = build_index(temporary)
         analysis = analyse_media(parsed, temporary, check_cancelled=check)
-        structure = build_structure_index(temporary, parsed)
+        structure = build_structure_index(temporary, parsed, check_cancelled=check)
         if parsed.truncated or analysis.ambiguous_maps or analysis.warnings or not structure["complete"]:
             raise DocumentOperationError("Output failed structural/media validation or has medium-map name collisions.")
         if any(item.name not in analysis.medium_maps for item in analysis.invokes):

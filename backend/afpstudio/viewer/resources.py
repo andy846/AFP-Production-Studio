@@ -17,7 +17,7 @@ from typing import Any
 
 from readafp.triplets import codec_for_codepage_name, mcf_resource_names
 
-from .index import BCF, BFN, BCP, BMO, BPS, BOC, MCF1, MCF2, DocumentIndex, decode_ebcdic_name
+from .index import BCF, BCP, BFN, BMO, BOC, BPS, MCF1, MCF2, DocumentIndex, decode_ebcdic_name
 
 #: The embedded resource kind each begin field carries.
 EMBED_FIELDS = {
@@ -27,7 +27,7 @@ EMBED_FIELDS = {
 }
 
 
-def resource_dependencies(index: DocumentIndex, path: Path, max_items: int = 10000, inventory=()) -> dict[str, Any]:
+def resource_dependencies(index: DocumentIndex, path: Path, max_items: int = 10000, inventory=(), *, check_cancelled=lambda: None) -> dict[str, Any]:
     """Observe dependencies; inventory is operator evidence, never RIP telemetry."""
     definitions = []
     references = []
@@ -37,6 +37,8 @@ def resource_dependencies(index: DocumentIndex, path: Path, max_items: int = 100
     resource_name = None
     with Path(path).open("rb") as handle:
         for i in range(index.field_count):
+            if i % 256 == 0:
+                check_cancelled()
             sf_id = index.sf_ids[i]
             offset = int(index.offsets[i])
             if sf_id == 0xD3A8CE:  # BRS supplies a resource object's name
